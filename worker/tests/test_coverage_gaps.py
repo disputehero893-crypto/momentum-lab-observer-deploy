@@ -265,7 +265,9 @@ class SnapshotBuilderTests(unittest.TestCase):
         builder.build_watchlist()
         builder.build_watchlist()
         self.assertEqual(client.calendar_calls, 1)
-        self.assertEqual(client.bar_calls, 2)
+        # First build: prior-sessions page + today's page per symbol; the
+        # second build in the same minute reuses both.
+        self.assertEqual(client.bar_calls, 4)
 
     def test_short_calendar_fails_closed(self):
         with self.assertRaises(BrokerError):

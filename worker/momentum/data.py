@@ -11,11 +11,83 @@ from .journal import utc_now
 NY = ZoneInfo("America/New_York")
 
 class SnapshotBuilder:
-    def __init__(self, client, config):
+    def __init__(self, client, config, *, clock=None):
         self.client = client
         self.config = config
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._calendar_cache = None
         self._history_cache = {}
+        # Completed bars from the 30 prior sessions do not change during a
+        # session day, so they are fetched once per New York day per symbol.
+        # Only today's bars are re-read each minute (same data, fewer pages).
+        self._prior_cache = {}
+
+    def _metadata(self):
+        """Point-in-time float/catalyst facts.
+
+        A strategy that requires float/catalyst facts still needs the file
+        (``Config.paper_blockers`` reports ``point_in_time_symbol_metadata_missing``
+        and this raises). A strategy that never reads those facts (the liquid
+        large-cap presets) gets an empty mapping instead of a hard failure, so a
+        missing optional file cannot silently disable every snapshot.
+        """
+        path = Path(self.config.metadata_path)
+        try:
+            metadata = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            if self._requires_float_catalyst():
+                raise BrokerError("Cannot read point-in-time symbol metadata") from exc
+            return {}
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BrokerError("Cannot read point-in-time symbol metadata") from exc
+        if not isinstance(metadata, dict):
+            raise BrokerError("Symbol metadata must be an object keyed by symbol")
+        return metadata
+
+    def _requires_float_catalyst(self):
+        try:
+            from .strategy import load_strategy
+            return bool(load_strategy(self.config.strategy_overrides).requires_float_catalyst)
+        except Exception:
+            return True  # unknown strategy: keep the old fail-closed behaviour
+
+    def _history(self, symbol, at, completed_until, first_utc):
+        """Minute bars from the first prior session through the last completed minute."""
+        key = (symbol, self.config.data_feed, completed_until.isoformat())
+        if key in self._history_cache:
+            return self._history_cache[key]
+        today = at.astimezone(NY).date()
+        midnight_utc = datetime.combine(today, datetime.min.time(), tzinfo=NY).astimezone(timezone.utc)
+        prior_key = (symbol, self.config.data_feed, today.isoformat(), first_utc)
+        if prior_key not in self._prior_cache:
+            prior = self.client.bars(symbol, first_utc, (midnight_utc - timedelta(microseconds=1)).isoformat())
+            self._prior_cache = {k: v for k, v in self._prior_cache.items() if k[0] != symbol}
+            # Keep only rows inside the requested range (never double-count).
+            self._prior_cache[prior_key] = [bar for bar in prior if parse_time(bar["t"]) < midnight_utc]
+        end_utc = (completed_until - timedelta(microseconds=1)).isoformat()
+        todays = [bar for bar in self.client.bars(symbol, midnight_utc.isoformat(), end_utc)
+                  if parse_time(bar["t"]) >= midnight_utc]
+        history = [*self._prior_cache[prior_key], *todays]
+        self._history_cache = {k: v for k, v in self._history_cache.items() if k[0] != symbol}
+        self._history_cache[key] = (history, self.clock().isoformat())
+        return self._history_cache[key]
+
+    def prepare(self):
+        """Warm the calendar and this minute's history without reading quotes.
+
+        serve-paper calls this early in a cycle so the session's own
+        ``build_watchlist`` (after broker reconciliation) usually only needs
+        one fresh quote request.
+        """
+        at = self.clock()
+        completed_until = at.replace(second=0, microsecond=0)
+        prior_sessions = self._prior_sessions(at)
+        self._metadata()
+        first_date = datetime.fromisoformat(prior_sessions[0]).replace(hour=4, tzinfo=NY)
+        first_utc = first_date.astimezone(timezone.utc).isoformat()
+        for symbol in self.config.watchlist:
+            self._history(symbol, at, completed_until, first_utc)
+        return completed_until
 
     def _prior_sessions(self, now):
         date = now.astimezone(NY).date()
@@ -49,27 +121,17 @@ class SnapshotBuilder:
         return rows[-int(limit):]
 
     def build_watchlist(self):
-        at = datetime.now(timezone.utc)
+        at = self.clock()
         completed_until = at.replace(second=0, microsecond=0)
         prior_sessions = self._prior_sessions(at)
-        try:
-            metadata = json.loads(Path(self.config.metadata_path).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise BrokerError("Cannot read point-in-time symbol metadata") from exc
-        if not isinstance(metadata, dict):
-            raise BrokerError("Symbol metadata must be an object keyed by symbol")
+        metadata = self._metadata()
         first_date = datetime.fromisoformat(prior_sessions[0]).replace(hour=4, tzinfo=NY)
         first_utc = first_date.astimezone(timezone.utc).isoformat()
-        end_utc = (completed_until - timedelta(microseconds=1)).isoformat()
         # Historical calls occur before fresh quotes. A slow history request cannot make a quote appear fresh.
         for symbol in self.config.watchlist:
-            key = (symbol, self.config.data_feed, completed_until.isoformat())
-            if key not in self._history_cache:
-                history = self.client.bars(symbol, first_utc, end_utc)
-                self._history_cache = {k: v for k, v in self._history_cache.items() if k[0] != symbol}
-                self._history_cache[key] = (history, datetime.now(timezone.utc).isoformat())
+            self._history(symbol, at, completed_until, first_utc)
         raw_snapshots = self.client.snapshots(self.config.watchlist)
-        received = datetime.now(timezone.utc)
+        received = self.clock()
         stamp = received.isoformat().replace("+00:00", "Z")
         result = []
         for symbol in self.config.watchlist:

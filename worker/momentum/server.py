@@ -132,6 +132,8 @@ class Application:
             "paper_account": self._paper_account(paper_status),
             **({"day_trade_session": paper_status["day_trade_session"]}
                if isinstance(paper_status, dict) and paper_status.get("day_trade_session") else {}),
+            **({"stock_strategy": paper_status["stock_strategy"]}
+               if isinstance(paper_status, dict) and paper_status.get("stock_strategy") else {}),
         }
 
     def _paper_account(self, paper_status):

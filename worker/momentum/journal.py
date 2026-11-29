@@ -84,6 +84,7 @@ class Journal:
                     payload TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS events_run ON events(run_id, seq);
+                CREATE INDEX IF NOT EXISTS events_type ON events(event_type, seq);
                 CREATE TABLE IF NOT EXISTS trades (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     trade_id TEXT NOT NULL UNIQUE,

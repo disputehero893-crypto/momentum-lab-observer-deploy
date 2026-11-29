@@ -124,6 +124,31 @@ class DayTradeEquitySession:
     def status(self) -> dict:
         return plain(self.last_status)
 
+    def scan_summary(self) -> dict:
+        """Why the scanner did or did not find candidates: counts and codes only.
+
+        No prices, symbols or provider payloads, so it is safe for /health.
+        """
+        eng = self.engine
+        scan_log = getattr(eng, "scan_log", {}) or {}
+        reasons: dict[str, int] = {}
+        for row in scan_log.values():
+            for reason in (row or {}).get("reasons") or []:
+                reasons[str(reason)] = reasons.get(str(reason), 0) + 1
+        scanner = getattr(getattr(eng, "providers", None), "gainers_scanner", None)
+        scanner_status = {}
+        if scanner is not None and callable(getattr(scanner, "status", None)):
+            try:
+                raw = scanner.status()
+                scanner_status = {"last_skip": raw.get("last_skip"), "last_error": raw.get("last_error")}
+            except Exception:
+                scanner_status = {"last_skip": None, "last_error": "status_unavailable"}
+        return plain({"last_scan_at": self._last_scan.isoformat() if self._last_scan else None,
+                      "scanned_symbols": len(scan_log),
+                      "candidates": len(getattr(eng, "candidates", {}) or {}),
+                      "gate_rejections": dict(sorted(reasons.items(), key=lambda item: (-item[1], item[0]))[:8]),
+                      "scanner": scanner_status})
+
     def exposure(self) -> tuple[Decimal, int]:
         """Exposure and open positions owned by this session (for the large-cap screen)."""
         ev = self.last_evidence or {}
