@@ -271,6 +271,49 @@ def _baseline(path, *, account_id, window_start):
         raise ObservationError("accounting_baseline_invalid_or_mismatched") from None
 
 
+def _strategy_summary(session, *, snapshots_requested, builder, checked_at):
+    """Counts and reason codes only (no prices, quotes or account values)."""
+    decisions = session.get("decisions") if isinstance(session, dict) else None
+    decisions = decisions if isinstance(decisions, list) else []
+    reasons = {}
+    for row in decisions:
+        strategy = row.get("strategy") if isinstance(row, dict) else None
+        if isinstance(strategy, dict) and not strategy.get("accepted"):
+            for reason in (strategy.get("reasons") or [])[:1]:
+                reasons[str(reason)] = reasons.get(str(reason), 0) + 1
+    return {"checked_at": checked_at, "snapshots_requested": bool(snapshots_requested),
+            "symbols_evaluated": len(decisions),
+            "setups_accepted": sum(1 for row in decisions if isinstance(row, dict)
+                                   and isinstance(row.get("strategy"), dict) and row["strategy"].get("accepted")),
+            "top_rejections": dict(sorted(reasons.items(), key=lambda item: (-item[1], item[0]))[:8]),
+            "snapshot_error": getattr(builder, "last_error", None),
+            "prepare_error": getattr(builder, "last_prepare_error", None),
+            "session_errors": sorted(set(session.get("errors") or []))[:10] if isinstance(session, dict) else []}
+
+
+class _FailSoftSnapshotBuilder:
+    """Session-side builder for serve-paper. Any build failure yields [] (no entries).
+
+    The error class name is kept for /health and the cycle record; no URL,
+    payload or credential is retained.
+    """
+
+    def __init__(self, builder):
+        self.builder = builder
+        self.last_error = None
+        self.last_prepare_error = None
+
+    def build_watchlist(self):
+        try:
+            return self.builder.build_watchlist()
+        except Exception as exc:  # fail closed: no snapshots means no entries
+            self.last_error = type(exc).__name__
+            return []
+
+    def chart_bars(self, symbol, limit=60):
+        return self.builder.chart_bars(symbol, limit)
+
+
 class ObservationWorker:
     def __init__(self, config, *, provider=None, journal=None, snapshot_builder=None,
                  publisher=None, activity_fetcher=None, clock=None, instance_id=None,
@@ -307,7 +350,14 @@ class ObservationWorker:
         self.journal = journal or Journal(config.db_path, sample_seconds=config.journal_sample_seconds,
                                           min_free_bytes=config.journal_min_free_mb * 1024 * 1024)
         self._injected_builder = snapshot_builder
-        self.builder = snapshot_builder or SnapshotBuilder(self.provider, config)
+        self.builder = snapshot_builder or SnapshotBuilder(self.provider, config, clock=self.clock)
+        # serve-paper only: the large-cap session builds its own strategy
+        # snapshots after broker reconciliation (fresh quotes + this minute's
+        # bars). A failed build gives the session no snapshots for that cycle
+        # (it reports no_current_snapshots, entries stay off) instead of
+        # failing reconciliation and protective exits.
+        self._strategy_builder = (_FailSoftSnapshotBuilder(self.builder)
+                                  if self.stock_execution and snapshot_builder is None else None)
         self.market_collector = MarketWatchCollector(self.provider, config, clock=self.clock)
         self.history_collector = (None if snapshot_builder is not None else
             price_history_collector or PriceHistoryCollector(self.provider, config, clock=self.clock))
@@ -320,7 +370,7 @@ class ObservationWorker:
             OandaPracticeClient(config), pairs=config.forex_watchlist, clock=self.clock)
             if config.forex_watchlist else None)
         self.session = PaperSession(config, self.provider, journal=self.journal,
-                                    snapshot_builder=self.builder, clock=self.clock,
+                                    snapshot_builder=self._strategy_builder or self.builder, clock=self.clock,
                                     execution_guard=(lambda: not self.stop_event.is_set()) if self.stock_execution else None)
         # Separate day-trade equity session (candle profile), serve-paper only.
         # Its own scope, blockers and reconciliation; it never blocks the
@@ -346,6 +396,7 @@ class ObservationWorker:
         self.paper_account = None
         self._loop_error = None
         self._journal_degraded = False
+        self._stock_strategy_status = None
 
     def __enter__(self):
         if self._active or self.stop_event.is_set():
@@ -449,8 +500,11 @@ class ObservationWorker:
                           "activity_pages_exhausted": imported.coverage.get("activity_pages_exhausted") is True}
 
     def _snapshots(self):
-        # The normal observer fetches current prices only. Its separately owned
-        # PaperSession never builds history because snapshots=[] is explicit.
+        # serve-observe fetches current prices only; its PaperSession never
+        # builds history because snapshots=[] is explicit. serve-paper (stock
+        # execution) has its session build real strategy snapshots during the
+        # regular session; before this, serve-paper also passed [] and the
+        # large-cap strategy could never evaluate a symbol.
         # Keep the injected builder contract for deterministic component tests.
         snapshots, watch, blockers = [], None, []
         if self._injected_builder is not None and self.config.watchlist:
@@ -462,7 +516,23 @@ class ObservationWorker:
                 snapshots = []
         if watch is None:
             watch = self.market_collector.collect()
-        if not snapshots:
+        market_open = self._regular_session_open(watch)
+        if self._strategy_builder is not None and self.config.watchlist and not market_open:
+            # serve-paper outside the regular session (or calendar unknown):
+            # no strategy reads, same empty snapshots as before.
+            blockers.append("strategy_idle_regular_session_closed")
+        elif self._strategy_builder is not None and self.config.watchlist:
+            # serve-paper: warm this minute's bars now; the session reads the
+            # fresh quotes itself after reconciliation (snapshots=None).
+            try:
+                self.builder.prepare()
+                snapshots = None
+            except Exception as exc:
+                snapshots = []
+                self._strategy_builder.last_prepare_error = type(exc).__name__
+                blockers.append("strategy_inputs_unavailable")
+        if snapshots is not None and not snapshots and "strategy_idle_regular_session_closed" not in blockers \
+                and "strategy_inputs_unavailable" not in blockers:
             blockers.append("strategy_inputs_unavailable")
         if not self.config.watchlist:
             blockers.append("watchlist_missing")
@@ -470,6 +540,12 @@ class ObservationWorker:
         if not data["verified"]:
             blockers.append("current_same_feed_quotes_unavailable")
         return snapshots, data, blockers, watch
+
+    @staticmethod
+    def _regular_session_open(watch):
+        """Exchange-calendar regular session (half days use the early close)."""
+        return (isinstance(watch, dict) and isinstance(watch.get("session"), dict)
+                and watch["session"].get("status") == "open")
 
     def _commands(self):
         if self.publisher is None:
@@ -628,8 +704,17 @@ class ObservationWorker:
                             session_ledger = candidate
                     self.execution_reason = reason
                     self.paper_execution_active = bool(active and execute)
+                if self._strategy_builder is not None:
+                    self._strategy_builder.last_error = None
                 session = self.session.cycle(snapshots=snapshots, session_ledger=session_ledger, execute=execute)
                 result["session"] = session
+                if self._strategy_builder is not None and self._strategy_builder.last_error:
+                    result["blockers"].append("strategy_snapshot_build_failed")
+                    result["strategy_snapshot_error"] = self._strategy_builder.last_error
+                if self.stock_execution:
+                    self._stock_strategy_status = _strategy_summary(
+                        session, snapshots_requested=snapshots is None,
+                        builder=self._strategy_builder, checked_at=self.clock().isoformat())
                 if self.day_trade is not None:
                     try:
                         result["day_trade"] = self.day_trade.cycle(
@@ -809,6 +894,14 @@ class ObservationWorker:
                 "blockers": list(last.get("blockers") or []), "errors": list(last.get("errors") or [])[:10],
                 "orders_submitted": len(self.day_trade.journal.events(event_type="day_trade_order_acknowledged")),
             }
+            scan = getattr(self.day_trade, "scan_summary", None)
+            if callable(scan):
+                try:
+                    status["day_trade_session"]["scan"] = scan()
+                except Exception:
+                    status["day_trade_session"]["scan"] = None
+        if self._stock_strategy_status is not None:
+            status["stock_strategy"] = deepcopy(self._stock_strategy_status)
         return status
 
     def run(self, *, max_cycles=None, elapsed_clock=time.monotonic):
