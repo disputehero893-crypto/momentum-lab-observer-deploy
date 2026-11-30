@@ -12,6 +12,8 @@ that process can call `cycle` with the watch it already collected.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -91,8 +93,17 @@ class CryptoPaperLoop:
         }
 
     def _risk_cfg(self):
+        """Shared RiskConfig with the crypto-only quote freshness swapped in.
+
+        Only ``max_quote_age_seconds`` differs; every other limit is the
+        shared value. Stocks and the candle session never call this.
+        """
         overrides = getattr(self.config, "risk_overrides", None) or {}
-        return RiskConfig(**overrides)
+        base = RiskConfig(**overrides)
+        age = getattr(self.config, "crypto_max_quote_age_seconds", None)
+        if age is None:
+            return base
+        return replace(base, max_quote_age_seconds=Decimal(str(age)))
 
     def _limits(self, risk_cfg):
         return limits_for_risk(risk_cfg, feed=CRYPTO_PAPER_FEED)

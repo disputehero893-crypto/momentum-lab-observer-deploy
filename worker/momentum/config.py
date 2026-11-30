@@ -79,6 +79,9 @@ class Config:
     crypto_watchlist: tuple = ()  # optional read-only spot crypto, never stock strategy inputs
     # Separate from observation. Default false leaves crypto watch-only.
     crypto_paper_execution_enabled: bool = False
+    # Crypto-only quote freshness for the crypto paper loop (rule + AI paths).
+    # Stocks and the candle session keep RiskConfig.max_quote_age_seconds.
+    crypto_max_quote_age_seconds: float = 2.0
     oanda_practice_api_token: str = field(default="", repr=False)
     oanda_practice_account_id: str = field(default="", repr=False)
     oanda_environment: str = ""
@@ -170,6 +173,9 @@ class Config:
             raise ConfigError("JOURNAL_MIN_FREE_MB must be between 0 and 10240")
         if not 1 <= self.poll_seconds <= 300:
             raise ConfigError("POLL_SECONDS must be between 1 and 300")
+        if (type(self.crypto_max_quote_age_seconds) not in (int, float)
+                or not 0 < self.crypto_max_quote_age_seconds <= 30):
+            raise ConfigError("CRYPTO_MAX_QUOTE_AGE_SECONDS must be greater than 0 and at most 30")
         if not 0 < self.quote_max_age_seconds <= 5:
             raise ConfigError("QUOTE_MAX_AGE_SECONDS must be greater than 0 and at most 5")
         if not 1 <= self.order_ttl_seconds <= 300:
@@ -236,6 +242,7 @@ class Config:
                 watchlist=_watchlist(env.get("WATCHLIST", "")),
                 crypto_watchlist=tuple(s.strip().upper() for s in env.get("CRYPTO_WATCHLIST", "").split(",") if s.strip()),
                 crypto_paper_execution_enabled=flag(env.get("CRYPTO_PAPER_EXECUTION_ENABLED"), "CRYPTO_PAPER_EXECUTION_ENABLED"),
+                crypto_max_quote_age_seconds=float(env.get("CRYPTO_MAX_QUOTE_AGE_SECONDS", "2")),
                 oanda_practice_api_token=env.get("OANDA_PRACTICE_API_TOKEN", ""),
                 oanda_practice_account_id=env.get("OANDA_PRACTICE_ACCOUNT_ID", ""),
                 oanda_environment=env.get("OANDA_ENVIRONMENT", "").strip().lower(),
@@ -344,6 +351,10 @@ class Config:
                 "pairs": list(self.crypto_watchlist),
                 "time_in_force": ["gtc", "ioc"],
             }
+            # Absent at the 2 s default, so existing reviewed hashes are unchanged.
+            if self.crypto_max_quote_age_seconds != 2:
+                settings["crypto_paper_orders"]["max_quote_age_seconds"] = str(
+                    Decimal(str(self.crypto_max_quote_age_seconds)).normalize())
         # Absent unless enabled, so existing reviewed hashes are unchanged.
         if self.accounting_baseline_auto:
             settings["accounting_baseline_auto"] = "empty_inventory_proven_by_broker_v1"
@@ -361,6 +372,7 @@ class Config:
             "watchlist": list(self.watchlist), "crypto_watchlist": list(self.crypto_watchlist),
             "crypto_paper_execution_enabled": bool(self.crypto_paper_execution_enabled),
             "crypto_paper_order_host": PAPER_API_HOST,
+            "crypto_max_quote_age_seconds": self.crypto_max_quote_age_seconds,
             "forex_watchlist": list(self.forex_watchlist),
             "oanda_practice_configured": bool(self.oanda_practice_api_token and self.oanda_practice_account_id),
             "oanda_environment": self.oanda_environment or None,
