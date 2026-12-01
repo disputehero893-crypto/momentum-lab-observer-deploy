@@ -45,6 +45,9 @@ class FakeLogger:
     def log_paper_order(self, **kw):
         return self._add("paper_order", kw, kw.get("event_key"))
 
+    def log_scanner_picks(self, **kw):
+        return self._add("scanner_picks", kw.get("payload") or kw, kw.get("event_key"))
+
     def kinds(self):
         return [row[0] for row in self.rows]
 

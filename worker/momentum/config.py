@@ -43,6 +43,12 @@ def _ai_paper_execute(env):
     from .ai_paper_trader import reviewed_execute_settings
     return reviewed_execute_settings(env)
 
+def _optional_float(raw):
+    """Unset or blank env stays None; otherwise a finite float."""
+    if raw is None or str(raw).strip() == "":
+        return None
+    return float(raw)
+
 def flag(value, name):
     if value is None or value == "":
         return False
@@ -82,6 +88,13 @@ class Config:
     # Crypto-only quote freshness for the crypto paper loop (rule + AI paths).
     # Stocks and the candle session keep RiskConfig.max_quote_age_seconds.
     crypto_max_quote_age_seconds: float = 2.0
+    # crypto_spot_momentum_v1 minimum rise across 4 quotes, as a percent
+    # (0.5 means 0.50%). Crypto-only; default keeps today's 0.50% bar.
+    crypto_momentum_min_rise_pct: float = 0.5
+    # Last-trade age for the large-cap stock strategy only. None = inherit
+    # StrategyConfig.max_quote_age_seconds (today's behavior). Quotes stay on
+    # their own 2 s limit.
+    stock_max_trade_age_seconds: float | None = None
     oanda_practice_api_token: str = field(default="", repr=False)
     oanda_practice_account_id: str = field(default="", repr=False)
     oanda_environment: str = ""
@@ -176,6 +189,13 @@ class Config:
         if (type(self.crypto_max_quote_age_seconds) not in (int, float)
                 or not 0 < self.crypto_max_quote_age_seconds <= 30):
             raise ConfigError("CRYPTO_MAX_QUOTE_AGE_SECONDS must be greater than 0 and at most 30")
+        if (type(self.crypto_momentum_min_rise_pct) not in (int, float)
+                or not 0 < self.crypto_momentum_min_rise_pct <= 2):
+            raise ConfigError("CRYPTO_MOMENTUM_MIN_RISE_PCT must be greater than 0 and at most 2")
+        if self.stock_max_trade_age_seconds is not None and (
+                type(self.stock_max_trade_age_seconds) not in (int, float)
+                or not 0 < self.stock_max_trade_age_seconds <= 60):
+            raise ConfigError("STOCK_MAX_TRADE_AGE_SECONDS must be greater than 0 and at most 60")
         if not 0 < self.quote_max_age_seconds <= 5:
             raise ConfigError("QUOTE_MAX_AGE_SECONDS must be greater than 0 and at most 5")
         if not 1 <= self.order_ttl_seconds <= 300:
@@ -243,6 +263,8 @@ class Config:
                 crypto_watchlist=tuple(s.strip().upper() for s in env.get("CRYPTO_WATCHLIST", "").split(",") if s.strip()),
                 crypto_paper_execution_enabled=flag(env.get("CRYPTO_PAPER_EXECUTION_ENABLED"), "CRYPTO_PAPER_EXECUTION_ENABLED"),
                 crypto_max_quote_age_seconds=float(env.get("CRYPTO_MAX_QUOTE_AGE_SECONDS", "2")),
+                crypto_momentum_min_rise_pct=float(env.get("CRYPTO_MOMENTUM_MIN_RISE_PCT", "0.5")),
+                stock_max_trade_age_seconds=_optional_float(env.get("STOCK_MAX_TRADE_AGE_SECONDS")),
                 oanda_practice_api_token=env.get("OANDA_PRACTICE_API_TOKEN", ""),
                 oanda_practice_account_id=env.get("OANDA_PRACTICE_ACCOUNT_ID", ""),
                 oanda_environment=env.get("OANDA_ENVIRONMENT", "").strip().lower(),
@@ -355,6 +377,9 @@ class Config:
             if self.crypto_max_quote_age_seconds != 2:
                 settings["crypto_paper_orders"]["max_quote_age_seconds"] = str(
                     Decimal(str(self.crypto_max_quote_age_seconds)).normalize())
+            if Decimal(str(self.crypto_momentum_min_rise_pct)) != Decimal("0.5"):
+                settings["crypto_paper_orders"]["momentum_min_rise_pct"] = str(
+                    Decimal(str(self.crypto_momentum_min_rise_pct)).normalize())
         # Absent unless enabled, so existing reviewed hashes are unchanged.
         if self.accounting_baseline_auto:
             settings["accounting_baseline_auto"] = "empty_inventory_proven_by_broker_v1"
@@ -362,6 +387,10 @@ class Config:
         if self.day_trade_profile:
             from .day_trade_profiles import hash_settings
             settings["day_trade_profile"] = hash_settings(self.day_trade_profile, self.risk_overrides, self.data_feed)
+        # Absent until set, so today's reviewed hash is unchanged at default.
+        if self.stock_max_trade_age_seconds is not None:
+            settings["stock_max_trade_age_seconds"] = str(
+                Decimal(str(self.stock_max_trade_age_seconds)).normalize())
         return sha256(json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def public(self):
@@ -373,6 +402,8 @@ class Config:
             "crypto_paper_execution_enabled": bool(self.crypto_paper_execution_enabled),
             "crypto_paper_order_host": PAPER_API_HOST,
             "crypto_max_quote_age_seconds": self.crypto_max_quote_age_seconds,
+            "crypto_momentum_min_rise_pct": self.crypto_momentum_min_rise_pct,
+            "stock_max_trade_age_seconds": self.stock_max_trade_age_seconds,
             "forex_watchlist": list(self.forex_watchlist),
             "oanda_practice_configured": bool(self.oanda_practice_api_token and self.oanda_practice_account_id),
             "oanda_environment": self.oanda_environment or None,

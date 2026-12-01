@@ -483,7 +483,10 @@ class PaperSession:
 
             # The risk watchdog runs even if no symbol produces an entry.
             for symbol, snapshot in by_symbol.items():
-                setup = evaluate_setup(snapshot, self.strategy)
+                setup = evaluate_setup(
+                    snapshot, self.strategy,
+                    max_trade_age_seconds=getattr(self.config, "stock_max_trade_age_seconds", None),
+                )
                 checked = self.risk.assess(setup.intent if setup.accepted else None, account, snapshot["quote"], now,
                                           connected=True, reconciled=reconciled,
                                           kill_switch=bool(control.get("flatten_requested")),

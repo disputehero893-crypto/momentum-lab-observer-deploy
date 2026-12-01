@@ -14,6 +14,7 @@ from decimal import Decimal, ROUND_DOWN
 RULE_NAME = "crypto_spot_momentum_v1"
 # Four fresh mids. The newest must be at least this far above the oldest.
 HISTORY_POINTS = 4
+# Default 0.50% rise. Overridable via Config.crypto_momentum_min_rise_pct.
 MIN_RISE = Decimal("0.005")
 # One percent under the entry. Sizes the buy and is the exit line.
 STOP_FRACTION = Decimal("0.01")
@@ -80,8 +81,16 @@ def _qty(ask, *, max_notional, max_shares, room):
     return qty
 
 
-def decide_crypto(quote, history, position, *, risk_cfg, exposure, open_positions, realized_pnl):
+def min_rise_from_config(config) -> Decimal:
+    """Convert CRYPTO_MOMENTUM_MIN_RISE_PCT (percent) to the fraction decide_crypto uses."""
+    pct = getattr(config, "crypto_momentum_min_rise_pct", 0.5)
+    return Decimal(str(pct)) / Decimal("100")
+
+
+def decide_crypto(quote, history, position, *, risk_cfg, exposure, open_positions, realized_pnl,
+                  min_rise=None):
     """Return a buy, a sell, or a hold. `history` is older mids, not including `quote`."""
+    rise_floor = MIN_RISE if min_rise is None else _decimal(min_rise)
     pair = quote["pair"]
     held = position if position and position.get("qty", Decimal("0")) > 0 else None
     points = list(history) + [quote["mid"]]
@@ -90,7 +99,7 @@ def decide_crypto(quote, history, position, *, risk_cfg, exposure, open_position
         rise_anchor is not None
         and all(points[index] <= points[index + 1] for index in range(len(points) - HISTORY_POINTS, len(points) - 1))
         and rise_anchor > 0
-        and (quote["mid"] - rise_anchor) / rise_anchor >= MIN_RISE
+        and (quote["mid"] - rise_anchor) / rise_anchor >= rise_floor
     )
     age_limit_ms = int(risk_cfg.max_quote_age_seconds * 1000)
     spread_bps = (quote["ask"] - quote["bid"]) / quote["mid"] * Decimal("10000")

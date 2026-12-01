@@ -93,6 +93,50 @@ def foreign_filter(watchlist, claims: tuple[frozenset, frozenset]):
     return position, order
 
 
+
+# Fields we may keep from a scan_log row. Headlines, news text and raw provider
+# payloads stay out of paper_events (tickers, score, reasons, timestamp only).
+_SCAN_SCORE_KEYS = ("rank", "iex_pace_rvol", "iex_rvol_raw", "float_shares", "fresh_catalyst")
+_MAX_SCAN_ROWS = 50
+
+
+def scanner_picks_payload(scan_log, *, scanned_at, profile) -> dict:
+    """Compact, non-secret record of one scanner pass, safe for paper_events."""
+    picks = []
+    for symbol, row in list(sorted((scan_log or {}).items()))[:_MAX_SCAN_ROWS]:
+        row = row or {}
+        item = {
+            "symbol": str(symbol),
+            "passed": bool(row.get("passed")),
+            "reasons": [str(reason) for reason in (row.get("reasons") or [])][:16],
+        }
+        for key in _SCAN_SCORE_KEYS:
+            if key not in row or row[key] is None:
+                continue
+            value = row[key]
+            if key == "fresh_catalyst":
+                item[key] = bool(value)
+            elif isinstance(value, bool):
+                item[key] = value
+            elif isinstance(value, int) and not isinstance(value, bool):
+                item[key] = value
+            else:
+                item[key] = format(value, "f") if isinstance(value, Decimal) else str(value)
+        picks.append(item)
+    if hasattr(scanned_at, "isoformat"):
+        stamp = scanned_at.isoformat()
+    else:
+        stamp = str(scanned_at)
+    return {
+        "profile": profile,
+        "scanned_at": stamp,
+        "scanned_symbols": len(picks),
+        "candidates": [row["symbol"] for row in picks if row["passed"]],
+        "picks": picks,
+        "mode": "paper",
+    }
+
+
 class DayTradeEquitySession:
     def __init__(self, config, provider, journal, *, providers=None, engine=None, clock=None,
                  execution_guard: Callable[[], bool] | None = None, env=None):
@@ -115,6 +159,7 @@ class DayTradeEquitySession:
         self._day = None
         self._applied: dict[str, int] = {}
         self._last_scan = None
+        self._pending_scan_event: dict | None = None
         self._last_bar: dict[str, datetime] = {}
         self._loaded: set[str] = set()
         self.last_evidence: dict | None = None
@@ -149,6 +194,12 @@ class DayTradeEquitySession:
                       "gate_rejections": dict(sorted(reasons.items(), key=lambda item: (-item[1], item[0]))[:8]),
                       "scanner": scanner_status})
 
+    def take_scan_event(self) -> dict | None:
+        """One-shot scanner snapshot for paper_events. Never part of /health."""
+        event = self._pending_scan_event
+        self._pending_scan_event = None
+        return event
+
     def exposure(self) -> tuple[Decimal, int]:
         """Exposure and open positions owned by this session (for the large-cap screen)."""
         ev = self.last_evidence or {}
@@ -178,7 +229,7 @@ class DayTradeEquitySession:
             close = None
         self.engine.start_session(day, close)
         self.engine.positions, self.engine.pending = {}, {}
-        self._day, self._applied, self._last_scan = day, {}, None
+        self._day, self._applied, self._last_scan, self._pending_scan_event = day, {}, None, None
         self._last_bar, self._loaded = {}, set()
 
     # ---- reconcile (own scope only) ----------------------------------------------
@@ -405,6 +456,9 @@ class DayTradeEquitySession:
                 self._last_scan = now
                 try:
                     self.engine.refresh_candidates(now)
+                    self._pending_scan_event = scanner_picks_payload(
+                        getattr(self.engine, "scan_log", {}) or {},
+                        scanned_at=now, profile=self.profile)
                 except Exception:
                     status["errors"].append("day_trade_scanner_failed")
             symbols = sorted(self.engine.positions) + [s for s in sorted(self.engine.candidates)

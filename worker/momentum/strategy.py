@@ -298,14 +298,21 @@ def lookup_same_clock_volume_median(
     return positive_decimal(raw, "same_clock_volume_median")
 
 
-def evaluate_setup(snapshot: Mapping[str, Any], config: StrategyConfig | None = None) -> Decision:
-    """Evaluate one causal observation and tag every result with its config hash."""
+def evaluate_setup(snapshot: Mapping[str, Any], config: StrategyConfig | None = None,
+                   *, max_trade_age_seconds: float | Decimal | None = None) -> Decision:
+    """Evaluate one causal observation and tag every result with its config hash.
+
+    ``max_trade_age_seconds`` is the last-trade freshness limit. When omitted,
+    the trade is still checked against ``cfg.max_quote_age_seconds`` (today's
+    behavior). Quote freshness is always ``cfg.max_quote_age_seconds``.
+    """
     cfg = config or StrategyConfig()
-    result = _evaluate_setup(snapshot, cfg)
+    result = _evaluate_setup(snapshot, cfg, max_trade_age_seconds=max_trade_age_seconds)
     return replace(result, profile=cfg.profile, metrics={**result.metrics, "config_id": cfg.config_id})
 
 
-def _evaluate_setup(snapshot: Mapping[str, Any], cfg: StrategyConfig) -> Decision:
+def _evaluate_setup(snapshot: Mapping[str, Any], cfg: StrategyConfig,
+                    *, max_trade_age_seconds: float | Decimal | None = None) -> Decision:
     try:
         spec = cfg.preset_spec
         if spec.gated and not cfg.enable_gated_presets:
@@ -343,7 +350,11 @@ def _evaluate_setup(snapshot: Mapping[str, Any], cfg: StrategyConfig) -> Decisio
         trade_received = timestamp(trade.get("received_at"), "last_trade.received_at")
         if trade_time > now or trade_received > now or trade_received < trade_time:
             return Decision.reject("future_or_invalid_trade")
-        if Decimal(str((now - trade_time).total_seconds())) > cfg.max_quote_age_seconds:
+        trade_age_limit = (
+            cfg.max_quote_age_seconds if max_trade_age_seconds is None
+            else positive_decimal(max_trade_age_seconds, "max_trade_age_seconds")
+        )
+        if Decimal(str((now - trade_time).total_seconds())) > trade_age_limit:
             return Decision.reject("stale_trade")
         if not cfg.min_price <= last <= cfg.max_price or not cfg.min_price <= quote.ask <= cfg.max_price:
             return Decision.reject("price_outside_profile")

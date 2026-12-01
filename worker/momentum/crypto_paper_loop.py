@@ -20,7 +20,7 @@ from hashlib import sha256
 import time
 
 from .crypto_execution import CryptoPaperClient, CryptoPaperError, PAPER_HOST
-from .crypto_paper_strategy import decide_crypto, quote_from_row
+from .crypto_paper_strategy import decide_crypto, min_rise_from_config, quote_from_row
 from .paper_risk import CRYPTO_PAPER_FEED, CRYPTO_PAPER_PAIRS, RiskState, limits_for_risk
 from .risk import RiskConfig
 
@@ -252,7 +252,7 @@ class CryptoPaperLoop:
                 quote, [mid for _, mid in self.history.get(quote["pair"], [])][:-1],
                 self.positions.get(quote["pair"]), risk_cfg=risk_cfg,
                 exposure=self._exposure(), open_positions=len(self.positions),
-                realized_pnl=self.realized,
+                realized_pnl=self.realized, min_rise=min_rise_from_config(self.config),
             )
             if decision["action"] != "sell":
                 decisions.append({"pair": quote["pair"], "action": "hold", "reason": decision["reason"],
@@ -279,6 +279,7 @@ class CryptoPaperLoop:
                     quote, [mid for _, mid in self.history.get(quote["pair"], [])][:-1],
                     None, risk_cfg=risk_cfg, exposure=self._exposure(),
                     open_positions=len(self.positions), realized_pnl=self.realized,
+                    min_rise=min_rise_from_config(self.config),
                 )
                 if decision["action"] != "buy":
                     decisions.append({"pair": quote["pair"], "action": "hold", "reason": decision["reason"],

@@ -47,6 +47,8 @@ EVENT_KINDS = frozenset({
     "exit",
     "stop",
     "skip",
+    # Day-trade scanner results (tickers, score/reason, timestamp). Survives restarts.
+    "scanner_picks",
 })
 
 TRADE_EVENT_KINDS = frozenset({"signal", "entry", "exit", "stop", "skip"})
@@ -223,6 +225,9 @@ class DisabledPaperRunLogger:
         return False
 
     def log_trade_event(self, **kwargs):
+        return False
+
+    def log_scanner_picks(self, **kwargs):
         return False
 
     def close_run(self, **kwargs):
@@ -539,6 +544,22 @@ class PaperRunLogger:
         safe["mode"] = "paper"
         safe["placed_by_logger"] = False
         return self.append_event(event_key=event_key[:200], kind=kind, payload=safe, occurred_at=occurred_at)
+
+
+    def log_scanner_picks(self, *, payload, event_key=None, occurred_at=None):
+        """Record one scanner pass (tickers, score/reason, timestamp). Never submits."""
+        self._require_run()
+        safe = dict(payload or {})
+        safe["mode"] = "paper"
+        # Belt and braces: never persist news text or provider blobs.
+        safe.pop("catalyst", None)
+        safe.pop("headline", None)
+        for row in safe.get("picks") or []:
+            if isinstance(row, dict):
+                row.pop("catalyst", None)
+                row.pop("headline", None)
+        key = event_key or ("scanner-picks:" + self.run_key + ":" + str(safe.get("scanned_at") or _stamp(_time(occurred_at or self.clock()))))
+        return self.append_event(event_key=key[:200], kind="scanner_picks", payload=safe, occurred_at=occurred_at)
 
     def close_run(self, *, status="completed", summary=None, completed_at=None):
         if self.run_id is None:
