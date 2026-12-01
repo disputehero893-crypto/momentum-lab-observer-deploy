@@ -9,7 +9,7 @@ The equity strategy is an intraday bull flag. It needs a New York session, a $2â
 Long only. No shorts. At most one order each cycle.
 
 - Remember the last few mids for each pair on the watchlist (`BTC/USD`, `ETH/USD`, `SOL/USD`).
-- **Buy** when the newest mid is at least 0.5% above the mid from three quotes earlier, and each step in between was flat or higher. The order is a limit buy at the ask, `time_in_force=gtc`, with a fractional quantity.
+- **Buy** when the newest mid is at least `CRYPTO_MOMENTUM_MIN_RISE_PCT` (default 0.50, meaning 0.50%) above the mid from three quotes earlier, and each step in between was flat or higher. The order is a limit buy at the ask, `time_in_force=gtc`, with a fractional quantity. The setting is in `review_hash()` only when crypto paper execution is on and the value is not 0.5.
 - Size comes from the existing risk settings: the smaller of the max notional and a 1% stop against `per_trade_risk`. The shared risk screen still has to pass (exposure, daily loss, open positions, quote age, kill switch).
 - **Sell** the whole position when the mid falls to 1% under the entry. That order is a market sell with `time_in_force=ioc`. It still needs the paper lock and a clear kill switch.
 - A wide spread (more than the existing basis-point cap) or a quote older than the existing quote-age cap is skipped. The stock rule's five-cent spread cap is not used; it would reject every normal Bitcoin quote.

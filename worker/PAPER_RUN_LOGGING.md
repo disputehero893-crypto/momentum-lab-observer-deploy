@@ -23,6 +23,7 @@ Each observe cycle that runs the crypto paper loop also writes trade events to
 | exit   | a paper sell for a non-stop reason |
 | stop   | a paper sell because the 1% stop was hit |
 | skip   | a pair held for a new reason, an order was refused, or the whole cycle was skipped (kill switch, paper lock) |
+| scanner_picks | the day-trade movers scan just ran (tickers, pass/fail reasons, rank/RVOL/float, timestamp). Survives a restart. No headlines or provider payloads. |
 
 Payload fields: `symbol`, `asset_class`, `rule`, `side`, `price`, `qty`,
 `stop_price`, `entry_price`, `pnl`, `client_order_id`, `reason`, `pattern`,

@@ -139,6 +139,15 @@ def record_cycle(worker, result):
     try:
         state = _feed_state(worker, logger)
         cycle_id = result.get("cycle_id") or "unknown"
+        day_trade = getattr(worker, "day_trade", None)
+        if day_trade is not None and hasattr(day_trade, "take_scan_event"):
+            scan_event = day_trade.take_scan_event()
+            if scan_event:
+                logger.log_scanner_picks(
+                    payload=scan_event,
+                    event_key="scanner-picks:" + logger.run_key + ":" + str(scan_event.get("scanned_at") or cycle_id),
+                    occurred_at=scan_event.get("scanned_at") or result.get("completed_at"),
+                )
         status = "error" if result.get("error_code") else ("halted" if result.get("halted") else "observing")
         logger.log_heartbeat(
             status=status,

@@ -47,7 +47,8 @@ from .ai_advisor import (
 )
 from .crypto_execution import CryptoPaperError
 from .crypto_paper_loop import CryptoPaperLoop
-from .crypto_paper_strategy import QTY_STEP, STOP_FRACTION, decide_crypto, quote_from_row
+from .crypto_paper_strategy import (
+    QTY_STEP, STOP_FRACTION, decide_crypto, min_rise_from_config, quote_from_row)
 from .paper_risk import CRYPTO_PAPER_PAIRS
 
 log = logging.getLogger("momentum.ai_paper_trader")
@@ -513,9 +514,13 @@ class AICryptoPaperLoop(CryptoPaperLoop):
             return None, paused
         # Reuse the rule's entry screen for staleness/spread/loss/position caps
         # by asking it with a history that always "rises": its sizing is the cap.
+        rise = min_rise_from_config(self.config)
+        # History is only used to pass the rise screen so we can reuse rule sizing.
+        # Keep the synthetic rise above the 2% config cap.
         base = decide_crypto(
-            quote, [quote["mid"] * Decimal("0.99")] * 3, None, risk_cfg=risk_cfg,
-            exposure=self._exposure(), open_positions=len(self.positions), realized_pnl=self.realized)
+            quote, [quote["mid"] * Decimal("0.95")] * 3, None, risk_cfg=risk_cfg,
+            exposure=self._exposure(), open_positions=len(self.positions), realized_pnl=self.realized,
+            min_rise=rise)
         if base["action"] != "buy":
             return None, base["reason"]
         multiplier = self.trader.book.size_multiplier()
@@ -568,7 +573,8 @@ class AICryptoPaperLoop(CryptoPaperLoop):
             if held is None:
                 continue
             rule = decide_crypto(quote, [], held, risk_cfg=risk_cfg, exposure=self._exposure(),
-                                 open_positions=len(self.positions), realized_pnl=self.realized)
+                                 open_positions=len(self.positions), realized_pnl=self.realized,
+                                 min_rise=min_rise_from_config(self.config))
             if rule["action"] == "sell":
                 return self._sell(quote, rule, limits, "stop_hit", decisions)
 
