@@ -344,7 +344,7 @@ class Config:
         strategy = _strategy(self.strategy_overrides)
         settings = {"strategy_config_id": strategy.config_id,
                     "strategy_preset": strategy.preset,
-                    "risk_config_id": RiskConfig(**self.risk_overrides).config_id,
+                    "risk_config_id": RiskConfig.for_stock_strategy(strategy, self.risk_overrides).config_id,
                     "watchlist": list(self.watchlist), "feed": self.data_feed,
                     "quote_max_age_seconds": self.quote_max_age_seconds,
                     "order_ttl_seconds": self.order_ttl_seconds,

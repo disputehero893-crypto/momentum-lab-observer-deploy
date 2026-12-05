@@ -98,7 +98,7 @@ class HookTests(unittest.TestCase):
         worker = self.worker(logger)
         window = [{"t": "2026-11-26T12:00:00+00:00", "mid": "100"}, {"t": "2026-11-26T12:00:20+00:00", "mid": "101"}]
         buy = {"pair": "BTC/USD", "action": "buy", "reason": "momentum_rise", "rule": "crypto_spot_momentum_v1",
-               "side": "buy", "qty": "0.2", "price": "101", "stop_price": "99.99",
+               "side": "buy", "qty": "0.2", "price": "101", "stop_price": "99.99", "order_status": "filled",
                "client_order_id": "mlab_abc", "window": window, "bid": "100.9", "ask": "101", "mid": "100.95"}
         paper_run_hooks.record_cycle(worker, cycle_result({"enabled": True, "skipped": None, "decisions": [buy]}))
         self.assertEqual(logger.kinds()[:2], ["signal", "entry"])
@@ -107,13 +107,15 @@ class HookTests(unittest.TestCase):
         self.assertEqual(entry["pattern"], "momentum_rise")
         self.assertEqual(entry["window_start"], window[0]["t"])
         self.assertEqual(entry["window_end"], window[-1]["t"])
-        self.assertEqual(logger.rows[1][2], "entry:" + logger.run_key + ":mlab_abc")
+        self.assertEqual(logger.rows[1][2], "entry:crypto:mlab_abc")
         sell = dict(buy, action="sell", side="sell", reason="stop_hit", price="98", entry_price="101",
                     pnl="-0.6", client_order_id="mlab_def")
         paper_run_hooks.record_cycle(worker, cycle_result({"enabled": True, "skipped": None, "decisions": [sell]}, "c2"))
         trade = [row for row in logger.rows if row[0] in TRADE_EVENT_KINDS]
-        self.assertEqual([row[0] for row in trade], ["signal", "entry", "signal", "stop"])
+        self.assertEqual([row[0] for row in trade], ["signal", "entry", "signal", "exit", "stop"])
         self.assertEqual(trade[-1][1]["pnl"], "-0.6")
+        orders = [row[1] for row in logger.rows if row[0] == "paper_order"]
+        self.assertEqual([(order["side"], order["status"]) for order in orders], [("buy", "filled"), ("sell", "filled")])
 
     def test_skips_and_blockers_are_written_only_on_change(self):
         logger = FakeLogger()
@@ -151,9 +153,108 @@ class HookTests(unittest.TestCase):
         self.assertTrue(logger.rows[1][1]["order_refused"])
         self.assertEqual(logger.rows[1][1]["pattern"], "momentum_rise")
 
+    def test_sell_refusals_dedupe_by_sanitized_broker_diagnostic(self):
+        logger = FakeLogger()
+        worker = self.worker(logger)
+        sell = {"pair": "ETH/USD", "action": "hold", "intent": "sell", "signal_reason": "stop_hit",
+                "reason": "crypto_order_submission_failed",
+                "broker_error": {"http_status": 503, "message": "Service unavailable"}}
+        paper_run_hooks.record_cycle(worker, cycle_result({"decisions": [sell]}, "c1"))
+        pending = dict(sell, reason="crypto_order_pending", broker_error=None)
+        paper_run_hooks.record_cycle(worker, cycle_result({"decisions": [pending]}, "c2"))
+        paper_run_hooks.record_cycle(worker, cycle_result({"decisions": [sell]}, "c3"))
+        rejected = dict(sell, broker_error={"http_status": 422, "message": "Order rejected"})
+        paper_run_hooks.record_cycle(worker, cycle_result({"decisions": [rejected]}, "c4"))
+        paper_run_hooks.record_cycle(worker, cycle_result({"decisions": [pending]}, "c5"))
+        skips = [row[1] for row in logger.rows if row[0] == "skip"]
+        self.assertEqual([row.get("broker_error", {}).get("http_status") for row in skips], [503, None, 422])
+        self.assertFalse(skips[1].get("order_refused"))
+        self.assertNotIn("exit", logger.kinds())
+
+    def test_equity_exit_waits_for_confirmed_fill_and_uses_stable_event_key(self):
+        logger = FakeLogger()
+        worker = self.worker(logger)
+        action = {"kind": "day_trade_exit", "symbol": "ABCD", "qty": 1, "client_order_id": "mlab_exit"}
+        result = {"completed_at": NOW.isoformat(), "day_trade": {"actions": [dict(action, submitted=False)]}}
+        paper_run_hooks.record_cycle(worker, result)
+        self.assertEqual(logger.kinds(), ["heartbeat"])
+        result["day_trade"]["actions"] = [dict(action, submitted=True)]
+        paper_run_hooks.record_cycle(worker, result)
+        self.assertIn("paper_order", logger.kinds())
+        self.assertNotIn("exit", logger.kinds())
+        result["day_trade"]["actions"] = []
+        result["day_trade"]["exit_fills"] = [
+            {"client_order_id": "mlab_exit", "symbol": "ABCD", "qty": 1, "price": "10.01",
+             "status": "filled", "reason": "stop", "filled_at": NOW.isoformat()}]
+        paper_run_hooks.record_cycle(worker, result)
+        paper_run_hooks.record_cycle(worker, result)
+        exits = [row for row in logger.rows if row[0] == "exit"]
+        self.assertEqual(len(exits), 1)
+        self.assertEqual(exits[0][1]["price"], "10.01")
+        fresh = FakeLogger()
+        fresh.run_key = "paper-restarted"
+        paper_run_hooks.record_cycle(self.worker(fresh), result)
+        self.assertEqual(fresh.rows[0][2], exits[0][2])
+
+    def test_confirmed_crypto_exit_retries_cloud_write_on_next_cycle(self):
+        logger = FakeLogger(fail_on="exit")
+        worker = self.worker(logger)
+        sell = {"pair": "ETH/USD", "action": "sell", "side": "sell", "qty": "0.2", "price": "98",
+                "order_status": "filled",
+                "reason": "stop_hit", "client_order_id": "mlab_exit"}
+        with self.assertLogs("momentum.paper_run_hooks", "WARNING"):
+            paper_run_hooks.record_cycle(worker, cycle_result({"decisions": [sell]}, "c1"))
+        self.assertNotIn("exit", logger.kinds())
+        logger.fail_on = None
+        paper_run_hooks.record_cycle(worker, cycle_result({"decisions": []}, "c2"))
+        self.assertEqual(logger.kinds().count("exit"), 1)
+        self.assertEqual(logger.rows[0][2], logger.rows[1][2])
+
+    def test_crypto_fill_replays_after_restart_until_cloud_writes_complete(self):
+        fill = {"pair": "ETH/USD", "action": "sell", "side": "sell", "qty": "0.2", "price": "98",
+                "order_status": "filled", "reason": "stop_hit", "client_order_id": "mlab_exit"}
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Journal(ready(directory).db_path)
+            journal.append("crypto-paper", "crypto_paper_position", {"client_order_id": "mlab_legacy"},
+                           key="crypto-paper-position:mlab_legacy", timestamp=NOW.isoformat())
+            journal.append("crypto-paper", "crypto_paper_position", {"client_order_id": "mlab_exit", "fill": fill},
+                           key="crypto-paper-position:mlab_exit", timestamp=NOW.isoformat())
+            result = {"completed_at": NOW.isoformat()}
+            marker = "crypto-paper-feed-published:mlab_exit"
+            first = FakeLogger(fail_on="paper_order")
+            worker = self.worker(first)
+            worker.journal = journal
+            with self.assertLogs("momentum.paper_run_hooks", "WARNING"):
+                paper_run_hooks.record_cycle(worker, result)
+            self.assertIsNone(journal.event_by_key(marker))
+            second = FakeLogger()
+            second.run_key = "paper-restarted"
+            worker = self.worker(second)
+            worker.journal = journal
+            paper_run_hooks.record_cycle(worker, result)
+            self.assertEqual([key for _, _, key in first.rows],
+                             [key for kind, _, key in second.rows if kind in {"signal", "exit", "stop"}])
+            self.assertIsNotNone(journal.event_by_key(marker))
+            third = FakeLogger()
+            worker = self.worker(third)
+            worker.journal = journal
+            paper_run_hooks.record_cycle(worker, result)
+            self.assertEqual(third.kinds(), ["heartbeat"])
+
+    def test_acknowledged_or_zero_fill_crypto_sell_is_not_an_exit(self):
+        logger = FakeLogger()
+        sell = {"pair": "ETH/USD", "action": "sell", "side": "sell", "qty": "0.2", "price": "98",
+                "order_status": "new", "reason": "stop_hit", "client_order_id": "mlab_exit"}
+        paper_run_hooks.record_cycle(self.worker(logger), cycle_result({"decisions": [
+            sell, dict(sell, order_status="canceled", qty="0"), dict(sell, order_status="filled", price=None),
+            dict(sell, order_status="filled", client_order_id=None),
+        ]}))
+        self.assertEqual(logger.kinds(), ["heartbeat"])
+
     def test_write_failure_never_raises_and_stops_cycle_writes(self):
         logger = FakeLogger(fail_on="entry")
-        buy = {"pair": "BTC/USD", "action": "buy", "reason": "momentum_rise", "client_order_id": "mlab_x"}
+        buy = {"pair": "BTC/USD", "action": "buy", "side": "buy", "qty": "0.2", "price": "101",
+               "order_status": "filled", "reason": "momentum_rise", "client_order_id": "mlab_x"}
         with self.assertLogs("momentum.paper_run_hooks", "WARNING"):
             paper_run_hooks.record_cycle(self.worker(logger), cycle_result(
                 {"enabled": True, "skipped": None, "decisions": [buy]}))

@@ -8,7 +8,7 @@ selection and risk rules but swaps the parts that need the full tape:
   day, and an IEX-relative volume check instead of an absolute 5x RVOL. The
   movers scanner's RVOL is already today's IEX volume / the symbol's own IEX
   daily average; this profile divides it by the share of a normal day that has
-  traded so far (``cumulative_volume_fraction``) and asks for >= 3x pace.
+  traded so far (``cumulative_volume_fraction``) and asks for >= 2x pace.
 * News catalyst when available: a fresh Alpaca news headline is logged and
   preferred; with ``catalyst_policy="require"`` it becomes mandatory.
 * Entry needs a candle pattern from ``candle_patterns`` (bull flag, first
@@ -66,18 +66,20 @@ class CandleIexV1Params:
     max_price: Decimal = Decimal("20")
     max_float_exclusive: int = 20_000_000
     min_gain_pct: Decimal = Decimal("10")
-    min_iex_pace_rvol: Decimal = Decimal("3")
+    min_iex_pace_rvol: Decimal = Decimal("2")
     catalyst_policy: str = "prefer"            # "prefer" (log only) or "require"
     catalyst_max_age_hours: int = 24
     # Patterns
     timeframes: tuple[str, ...] = ("1m", "5m")
     enabled_patterns: tuple[str, ...] = cp.PATTERN_KINDS
-    one_minute: cp.PatternParams = cp.ONE_MINUTE
-    five_minute: cp.PatternParams = cp.FIVE_MINUTE
+    one_minute: cp.PatternParams = replace(cp.ONE_MINUTE, min_session_surge=Decimal("1.25"),
+                                          min_impulse_pct=Decimal("2.5"), max_retrace=Decimal("0.55"))
+    five_minute: cp.PatternParams = replace(cp.FIVE_MINUTE, min_session_surge=Decimal("1.10"),
+                                           min_impulse_pct=Decimal("4"), max_retrace=Decimal("0.55"))
     entry_start: str = "09:35"
-    entry_end: str = "11:30"                   # morning momentum only; midday chop excluded
+    entry_end: str | None = None              # optional narrower window; SessionClock sets the hard cutoff
     coverage_window_minutes: int = 10          # IEX gap guard: share of recent minutes with a bar
-    min_bar_coverage: Decimal = Decimal("0.6")
+    min_bar_coverage: Decimal = Decimal("0.5")
     # Orders and stops
     tick: Decimal = Decimal("0.01")
     max_stop_pct: Decimal = Decimal("4")       # stop distance cap as % of entry (1-minute patterns)
@@ -158,7 +160,7 @@ def candidate_gate(row: ScannerRow, float_shares: int | None, catalyst: Catalyst
         reasons.append("not_up_10pct")
     pace = row.rvol / cp.cumulative_volume_fraction(as_of) if row.rvol is not None else ZERO
     if pace < params.min_iex_pace_rvol:
-        reasons.append("iex_pace_rvol_below_3x")
+        reasons.append("iex_pace_rvol_below_threshold")
     fresh = catalyst is not None and \
         timedelta(0) <= as_of - catalyst.published_at <= timedelta(hours=params.catalyst_max_age_hours)
     if params.catalyst_policy == "require" and not fresh:
@@ -204,6 +206,7 @@ class SmallCapCandlePatternsIexV1:
         if self.blockers:
             return {}
         p = self.providers
+        self.candidates, self.catalysts, self.scan_log = {}, {}, {}
         for row in p.gainers_scanner.scan(as_of):
             catalyst = None
             if isinstance(p.catalyst_provider, CatalystProvider):
@@ -216,6 +219,7 @@ class SmallCapCandlePatternsIexV1:
                 self.catalysts[row.symbol] = bool(info["fresh_catalyst"])
             else:
                 self.candidates.pop(row.symbol, None)
+                self.catalysts.pop(row.symbol, None)
         return dict(self.scan_log)
 
     def _reject(self, reason: str, **metrics: Any) -> Decision:
@@ -295,8 +299,11 @@ class SmallCapCandlePatternsIexV1:
             return self._reject("not_a_candidate", symbol=sym, timeframe=tf)
         now = bar.end
         lt = local(now).time()
-        if not (_t(self.params.entry_start) <= lt <= _t(self.params.entry_end)):
+        if lt < _t(self.params.entry_start) or (self.params.entry_end is not None
+                and lt > _t(self.params.entry_end)):
             return self._reject("outside_entry_window", symbol=sym, timeframe=tf)
+        if not self.clock.entries_allowed(now):
+            return self._reject("after_entry_cutoff", symbol=sym, timeframe=tf)
         if not self._coverage_ok(series, tf, now):
             return self._reject("iex_bar_coverage_too_thin", symbol=sym, timeframe=tf)
         pp = self.params.one_minute if tf == "1m" else self.params.five_minute

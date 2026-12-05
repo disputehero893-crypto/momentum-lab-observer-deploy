@@ -297,6 +297,57 @@ class PaperClient:
             if not 0 <= risk_age <= 2 or intent.get("paper_only") is not True or intent.get("live_enabled") is not False:
                 raise PaperDisabled("A fresh paper risk approval is required")
 
+    def _require_empty_equity_slot(self, journal):
+        """Screen account-wide paper equity exposure for both entry paths."""
+        from .day_trade_session import TERMINAL, is_crypto_row
+
+        # Resolve earlier unconfirmed buy attempts from either scope
+        # before trusting broker lists that may not reflect that POST yet.
+        for prefix in ("paper", "day_trade"):
+            for event in journal.events(event_type=prefix + "_order_requested"):
+                payload = event["payload"]
+                intent = payload.get("intent") or {}
+                client_id = payload.get("client_order_id")
+                if intent.get("side") == "sell":
+                    continue
+                if intent.get("side") != "buy" or not client_id:
+                    raise PaperDisabled("Paper equity exposure could not be verified")
+                if any(journal.event_by_key(key + client_id) for key in
+                       ("ack:", "not-sent:", prefix + "_order_rejected:")):
+                    continue
+                found = self.order_by_client_id(client_id)
+                if (not isinstance(found, dict) or found.get("client_order_id") != client_id
+                        or found.get("symbol") != intent.get("symbol") or found.get("side") != "buy"
+                        or found.get("status") not in TERMINAL):
+                    raise PaperDisabled("An earlier paper equity buy is unresolved")
+
+        # An opening buy that fills between these reads is seen in the order
+        # list first or in the positions list second.
+        for rows, are_orders in ((self.open_orders, True), (self.positions, False)):
+            snapshot = rows()
+            if not isinstance(snapshot, list):
+                raise PaperDisabled("Paper equity exposure could not be verified")
+            for row in snapshot:
+                if not isinstance(row, dict) or not isinstance(row.get("symbol"), str) or not row["symbol"]:
+                    raise PaperDisabled("Paper equity exposure could not be verified")
+                if is_crypto_row(row):
+                    continue
+                if are_orders:
+                    if row.get("side") == "sell":
+                        continue
+                    if row.get("side") != "buy":
+                        raise PaperDisabled("Paper equity exposure could not be verified")
+                else:
+                    try:
+                        quantity = Decimal(str(row.get("qty")))
+                    except ArithmeticError:
+                        raise PaperDisabled("Paper equity exposure could not be verified") from None
+                    if not quantity.is_finite():
+                        raise PaperDisabled("Paper equity exposure could not be verified")
+                    if quantity == 0:
+                        continue
+                raise PaperDisabled("Paper equity slot is already occupied")
+
     def submit(self, intent, journal, run_id, *, quote, guard, scope=None):
         """Persist before POST; recover by ID, never blindly repeat an ambiguous POST.
 
@@ -316,13 +367,17 @@ class PaperClient:
         if intent.get("mode") != "paper" or intent.get("profile") not in APPROVED_PAPER_PROFILES:
             raise PaperDisabled("Unapproved intention environment or profile")
         if scope is None:
-            if intent.get("config_id") != load_strategy(self.config.strategy_overrides).config_id:
+            strategy = load_strategy(self.config.strategy_overrides)
+            if intent.get("config_id") != strategy.config_id:
                 raise PaperDisabled("Strategy configuration changed since the intention")
         elif intent.get("profile") != scope.profile or intent.get("config_id") != scope.config_id \
                 or self.config.day_trade_profile != scope.profile:
             raise PaperDisabled("Day-trade profile or configuration changed since the intention")
-        if intent.get("side") == "buy" and intent.get("risk_config_id") != RiskConfig(**self.config.risk_overrides).config_id:
-            raise PaperDisabled("Entry is missing a current risk approval")
+        if intent.get("side") == "buy":
+            risk = (RiskConfig.for_stock_strategy(strategy, self.config.risk_overrides) if scope is None
+                    else RiskConfig(**self.config.risk_overrides))
+            if intent.get("risk_config_id") != risk.config_id:
+                raise PaperDisabled("Entry is missing a current risk approval")
         symbol = intent.get("symbol", "")
         if not SYMBOL.fullmatch(symbol) or intent.get("side") not in {"buy", "sell"}:
             raise ValueError("Only long-equity buy/sell intents are supported")
@@ -360,6 +415,10 @@ class PaperClient:
             raise AmbiguousSubmission("Previously attempted order not found; automatic resubmission blocked")
         guard()
         self._submission_freshness(intent, quote)
+        if intent["side"] == "buy":
+            if qty * price > min(Decimal("1000"), risk.max_notional):
+                raise PaperDisabled("Paper equity notional cap exceeded")
+            self._require_empty_equity_slot(journal)
         journal.append(run_id, ev + "requested", {"client_order_id": client_id, "intent": intent, "request": payload},
                        key=key)
         # Recheck the locally durable kill switch immediately before the external request.

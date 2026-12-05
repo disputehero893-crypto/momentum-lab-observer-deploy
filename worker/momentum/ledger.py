@@ -20,6 +20,7 @@ NY = ZoneInfo("America/New_York")
 UTC = timezone.utc
 ACTUAL_COSTS = "actual"
 PAPER_ZERO_FEES = "paper_zero_fee_simulation"
+PAPER_SESSION_LEDGER_MAX_AGE_SECONDS = 15
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/+\-]{0,255}\Z")
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.\-]{0,31}\Z")
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\Z")
@@ -35,6 +36,34 @@ class LedgerError(ValueError):
 
 class LedgerConflict(LedgerError):
     """An immutable source revision or batch identity changed its meaning."""
+
+
+def paper_session_ledger_fresh(as_of, now):
+    """Require a nonfuture import watermark from the current New York date."""
+    try:
+        return (_time(as_of).astimezone(NY).date() == _time(now).astimezone(NY).date()
+                and 0 <= _instant(now) - _instant(as_of) <= PAPER_SESSION_LEDGER_MAX_AGE_SECONDS * 1_000_000_000)
+    except LedgerError:
+        return False
+
+
+def paper_session_ledger_valid(ledger, now, *, account_id=None):
+    if not isinstance(ledger, dict) or ledger.get("complete") is not True:
+        return False
+    if ledger.get("environment", "paper") != "paper":
+        return False
+    if account_id is not None and ledger.get("account_id") not in (None, account_id):
+        return False
+    source = ledger.get("source")
+    if not isinstance(source, str) or not source.strip():
+        return False
+    try:
+        return (ledger.get("session_date") == _time(now).astimezone(NY).date().isoformat()
+                and paper_session_ledger_fresh(ledger.get("as_of"), now)
+                and _decimal(ledger.get("fees"), "fees", nonnegative=True).is_finite()
+                and _decimal(ledger.get("realized_pnl"), "realized P&L").is_finite())
+    except LedgerError:
+        return False
 
 
 def _json(value):
@@ -428,8 +457,8 @@ class AccountingLedger:
         if not isinstance(cost_policy, str) or cost_policy not in {ACTUAL_COSTS, PAPER_ZERO_FEES}:
             raise LedgerError("Choose actual or explicit paper_zero_fee_simulation costs")
         max_age = _decimal(max_age_seconds, "maximum evidence age", positive=True)
-        if max_age > 5:
-            raise LedgerError("Evidence freshness cannot exceed the five-second session gate")
+        if max_age > PAPER_SESSION_LEDGER_MAX_AGE_SECONDS:
+            raise LedgerError("Evidence freshness cannot exceed the paper session gate")
         with self._connect() as db:
             db.execute("BEGIN")
             batch = db.execute("SELECT * FROM accounting_batches WHERE account_id=? AND environment=? AND source=? ORDER BY seq DESC LIMIT 1",

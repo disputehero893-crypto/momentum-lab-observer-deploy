@@ -15,9 +15,11 @@ from urllib.error import HTTPError, URLError
 
 from momentum.alpaca import (AmbiguousSubmission, BrokerError, PaperClient, PaperDisabled,
                              decimal_string, parse_time)
+from momentum.day_trade_session import DayTradeScope
 from momentum.journal import Journal
 from worker_fakes import armed_config, FakeVenue
-from momentum.risk import RiskManager
+from momentum.risk import RiskConfig, RiskManager
+from momentum.small_cap_candle_patterns_iex_v1 import PROFILE_ID as DAY_TRADE_PROFILE
 from momentum.strategy import evaluate_setup, load_strategy
 
 
@@ -28,9 +30,11 @@ def approved(venue):
                "as_of": snapshot["now"]}
     # Paper-stack (#9/#19) default preset is the liquid IEX universe; the armed fake config
     # scopes the strategy to its synthetic DEMO-* symbols via strategy_overrides.
-    setup = evaluate_setup(snapshot, load_strategy(venue.client.config.strategy_overrides))
-    intent = RiskManager().assess(setup.intent, account, snapshot["quote"], snapshot["now"],
-                                  connected=True, reconciled=True).intent
+    config = venue.client.config
+    strategy = load_strategy(config.strategy_overrides)
+    intent = RiskManager(RiskConfig.for_stock_strategy(strategy, config.risk_overrides)).assess(
+        evaluate_setup(snapshot, strategy).intent, account, snapshot["quote"], snapshot["now"],
+        connected=True, reconciled=True).intent
     return intent, snapshot["quote"]
 
 
@@ -266,6 +270,62 @@ class SubmitGuardTests(unittest.TestCase):
             with self.subTest(price=price):
                 with self.assertRaises(ValueError):
                     self._submit(dict(self.intent, entry_limit=price))
+        self._no_post()
+
+    def test_each_stock_entry_path_refuses_a_held_position_or_working_buy(self):
+        cfg = replace(self.cfg, day_trade_profile=DAY_TRADE_PROFILE)
+        self.venue.client.config = replace(cfg, paper_reviewed_config_hash=cfg.review_hash())
+        scope = DayTradeScope(DAY_TRADE_PROFILE, "fixture-scope", frozenset(cfg.watchlist))
+        day_intent = dict(self.intent, symbol="FAKE", profile=scope.profile, config_id=scope.config_id,
+                          risk_config_id=RiskConfig(**cfg.risk_overrides).config_id)
+        routes = [(self.intent, self.quote, None, "FAKE"),
+                  (day_intent, dict(self.quote, symbol="FAKE"), scope, self.intent["symbol"])]
+        for intent, quote, route, other_symbol in routes:
+            for positions, orders in (([{"symbol": other_symbol, "qty": "1"}], []),
+                                      ([], [{"symbol": other_symbol, "side": "buy"}])):
+                with self.subTest(route=route, positions=positions), patch.object(
+                        self.venue.client, "positions", return_value=positions), patch.object(
+                        self.venue.client, "open_orders", return_value=orders):
+                    with self.assertRaisesRegex(PaperDisabled, "equity slot is already occupied"):
+                        self.venue.client.submit(intent, self.journal, "paper-test", quote=quote,
+                                                 guard=lambda: True, scope=route)
+        self._no_post()
+        self.assertFalse(self.journal.events(event_type="paper_order_requested"))
+        self.assertFalse(self.journal.events(event_type="day_trade_order_requested"))
+
+    def test_account_slot_reads_working_orders_before_positions_and_fails_closed(self):
+        reads = []
+        with patch.object(self.venue.client, "open_orders", side_effect=lambda: reads.append("orders") or []), \
+                patch.object(self.venue.client, "positions",
+                             side_effect=lambda: reads.append("positions") or [{"symbol": "FAKE", "qty": "NaN"}]):
+            with self.assertRaisesRegex(PaperDisabled, "exposure could not be verified"):
+                self._submit()
+        self.assertEqual(reads, ["orders", "positions"])
+        self._no_post()
+
+    def test_unconfirmed_buy_from_the_other_route_reserves_the_equity_slot(self):
+        prior_id = "mlab_unconfirmed_fixture"
+        self.journal.append("day-trade-test", "day_trade_order_requested",
+                            {"client_order_id": prior_id, "intent": {"symbol": "FAKE", "side": "buy"}},
+                            key="paper-request:" + prior_id)
+        with self.assertRaisesRegex(PaperDisabled, "earlier paper equity buy is unresolved"):
+            self._submit()
+        self._no_post()
+        self.venue.orders[prior_id] = {"client_order_id": prior_id, "symbol": "FAKE",
+                                       "side": "buy", "status": "canceled"}
+        self.assertEqual(self._submit()["side"], "buy")
+
+    def test_crypto_does_not_take_the_equity_slot_and_protective_sells_bypass_it(self):
+        with patch.object(self.venue.client, "open_orders", return_value=[{"symbol": "ETH/USD", "side": "buy"}]), \
+                patch.object(self.venue.client, "positions", return_value=[{"symbol": "ETHUSD", "qty": "0.1"}]):
+            self.assertEqual(self._submit()["side"], "buy")
+        with patch.object(self.venue.client, "open_orders", side_effect=AssertionError("sell checked the entry slot")):
+            sell = dict(self.intent, side="sell", setup_id="protective")
+            self.assertEqual(self._submit(sell)["side"], "sell")
+
+    def test_buy_cannot_exceed_the_absolute_equity_notional_cap(self):
+        with self.assertRaisesRegex(PaperDisabled, "notional cap exceeded"):
+            self._submit(dict(self.intent, qty=100, entry_limit="10.01"))
         self._no_post()
 
     def test_prior_attempt_without_visible_order_blocks_resubmission(self):

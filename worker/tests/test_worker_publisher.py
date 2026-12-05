@@ -8,12 +8,13 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from momentum.alpaca import NoRedirect
 from momentum.config import Config
 from momentum.journal import Journal
-from momentum.publisher import MAX_RESPONSE_BYTES, Publisher, PublisherError
+from momentum.publisher import MAX_RESPONSE_BYTES, Publisher, PublisherError, dispatch_error_detail
 
 
 OWNER = "9d59c43f-1d43-494e-afd9-1f73edabb444"
@@ -198,7 +199,7 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "command_ack_unconfirmed")
                 self.assertTrue(Journal(self.path).kill_switch()["enabled"])
 
-    def test_invalid_entire_batch_halts_without_partial_ack_or_remote_error_echo(self):
+    def test_invalid_entire_batch_blocks_dispatch_without_partial_ack_or_remote_error_echo(self):
         invalid = (None, {"error": "RAW_FAKE_SECRET"}, [{**COMMAND, "owner_id": OTHER}],
                    [{**COMMAND, "kind": "flatten"}], [{**COMMAND, "nonce": "bad"}],
                    [{**COMMAND, "error": "RAW_FAKE_SECRET"}],
@@ -215,17 +216,43 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "command_invalid")
             self.assertNotIn("RAW_FAKE_SECRET", str(caught.exception))
             self.assertEqual(calls, ["GET"])
-            self.assertTrue(Journal(self.path).kill_switch()["enabled"])
+            self.assertFalse(Journal(self.path).kill_switch()["enabled"])
         self.assertNotIn("RAW_FAKE_SECRET", json.dumps(self.journal.events()))
 
-    def test_unreadable_command_channel_halts_and_cannot_claim_ack(self):
+    def test_unreadable_command_channel_blocks_dispatch_without_latching(self):
         def transport(*args):
-            raise OSError("RAW_FAKE_SECRET")
+            raise TimeoutError("RAW_FAKE_SECRET")
         with self.assertRaises(PublisherError) as caught:
             self.publisher(transport).acknowledge_halts(self.journal)
         self.assertEqual(caught.exception.code, "command_poll_failed")
-        self.assertTrue(Journal(self.path).kill_switch()["enabled"])
-        self.assertNotIn("RAW_FAKE_SECRET", json.dumps(self.journal.events()))
+        self.assertFalse(Journal(self.path).kill_switch()["enabled"])
+        detail = dispatch_error_detail(caught.exception)
+        self.assertEqual(detail["cause"]["publisher_error_code"], "publication_unavailable")
+        self.assertEqual(detail["cause"]["cause"], {
+            "class": "TimeoutError", "message": "Command channel request timed out"})
+        self.assertNotIn("RAW_FAKE_SECRET", json.dumps(detail))
+
+    def test_http_poll_diagnostic_keeps_status_and_class_but_no_remote_text(self):
+        error = HTTPError("https://fixture.invalid?token=RAW_FAKE_SECRET", 503,
+                          "RAW_FAKE_SECRET", {}, None)
+        with patch("momentum.publisher.build_opener") as opener:
+            opener.return_value.open.side_effect = error
+            with self.assertRaises(PublisherError) as caught:
+                Publisher(CONFIG, clock=lambda: NOW).acknowledge_halts(self.journal)
+        detail = dispatch_error_detail(caught.exception)
+        self.assertEqual(detail["cause"]["cause"], {
+            "class": "HTTPError", "message": "Supabase returned an unsuccessful HTTP status",
+            "http_status": 503})
+        self.assertNotIn("fixture.invalid", json.dumps(detail))
+        self.assertNotIn("RAW_FAKE_SECRET", json.dumps(detail))
+
+    def test_distinguishes_a_future_cloud_timestamp_from_other_validation_failures(self):
+        future = {**COMMAND, "created_at": "2026-10-16T13:30:06Z"}
+        with self.assertRaises(PublisherError) as caught:
+            self.publisher(lambda *args: [future]).acknowledge_halts(self.journal)
+        self.assertEqual(caught.exception.code, "command_invalid")
+        self.assertIn("five-second future tolerance", dispatch_error_detail(caught.exception)["cause"]["message"])
+        self.assertFalse(self.journal.kill_switch()["enabled"])
 
     def test_historical_halt_marker_does_not_override_later_clear(self):
         self.journal.set_kill_switch(True, "Supabase halt_new_entries command",

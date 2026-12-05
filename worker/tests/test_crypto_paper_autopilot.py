@@ -2,12 +2,14 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from io import BytesIO
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 import tempfile
 import unittest
 
 from momentum.crypto_observation import build_crypto_watch
-from momentum.crypto_paper_loop import CryptoPaperLoop
+from momentum.crypto_paper_loop import CryptoPaperLoop, RUN_ID, _client_id
 from momentum.journal import Journal
 from momentum.crypto_execution import PAPER_HOST, PAPER_ORIGIN
 import momentum.crypto_execution as crypto_execution
@@ -43,14 +45,17 @@ def rising_watches(now=NOW):
 class Transport:
     def __init__(self):
         self.calls = []
+        self.market_price = "99"
 
     def __call__(self, method, url, headers, payload):
         host = urlsplit(url).hostname
         if host != PAPER_HOST:
             raise AssertionError("order host " + str(host))
         self.calls.append({"method": method, "url": url, "payload": dict(payload)})
-        return {"id": "paper-1", "status": "accepted", "symbol": payload["symbol"],
+        return {"id": "paper-1", "status": "filled", "symbol": payload["symbol"],
                 "qty": payload["qty"], "side": payload["side"], "type": payload["type"],
+                "filled_qty": payload["qty"],
+                "filled_avg_price": payload.get("limit_price") or self.market_price,
                 "time_in_force": payload["time_in_force"], "client_order_id": payload["client_order_id"]}
 
 
@@ -61,6 +66,157 @@ def ready(directory, **changes):
 
 
 class AutopilotTests(unittest.TestCase):
+    def test_timeout_can_recover_fill_after_restart_without_reposting(self):
+        calls = []
+        order = {}
+
+        def transport(method, url, headers, payload):
+            calls.append(method)
+            self.assertEqual(urlsplit(url).hostname, PAPER_HOST)
+            if method == "POST":
+                order.update(payload)
+                raise TimeoutError("may contain a URL or credential")
+            self.assertTrue(url.endswith(order["client_order_id"]))
+            return {**order, "status": "filled", "filled_qty": order["qty"], "filled_avg_price": "98"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = ready(directory)
+            journal = Journal(cfg.db_path)
+            journal.append(RUN_ID, "crypto_paper_position",
+                           {"pair": PAIR, "qty": "1", "entry": "100"}, key="legacy-position")
+            loop = CryptoPaperLoop(cfg, journal=journal, clock=lambda: NOW, transport=transport)
+            first = loop.cycle(watch(NOW, "98", "98.02"))
+            self.assertEqual(first["decisions"][-1]["broker_error"], {"error_class": "TimeoutError"})
+            self.assertNotIn("credential", str(journal.events(event_type="crypto_paper_order_uncertain")))
+            loop = CryptoPaperLoop(cfg, journal=journal, clock=lambda: NOW, transport=transport)
+            settled = loop.cycle({})
+            self.assertEqual(settled["orders_submitted"], 0)
+            self.assertEqual(settled["decisions"][-1]["action"], "sell")
+            self.assertEqual(loop.positions, {})
+            self.assertEqual(calls, ["POST", "GET"])
+
+    def test_operator_confirmed_not_sent_rotates_legacy_id(self):
+        legacy_id = _client_id(PAIR, "sell", "100")
+        prior = {"client_order_id": legacy_id, "symbol": PAIR, "side": "sell", "qty": "1"}
+        transport = Transport()
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = ready(directory)
+            journal = Journal(cfg.db_path)
+            journal.append(RUN_ID, "crypto_paper_position",
+                           {"pair": PAIR, "qty": "1", "entry": "100"}, key="legacy-position")
+            journal.append(RUN_ID, "crypto_paper_order_requested", {"request": prior},
+                           key="crypto-paper-request:" + legacy_id)
+            journal.append(RUN_ID, "crypto_paper_order_not_sent",
+                           {"client_order_id": legacy_id, "reason": "operator_broker_confirmed_not_routed"},
+                           key="crypto-paper-not-sent:" + legacy_id)
+            loop = CryptoPaperLoop(cfg, journal=journal, clock=lambda: NOW, transport=transport)
+            out = loop.cycle(watch(NOW, "98", "98.02"))
+            self.assertEqual(out["orders_submitted"], 1)
+            self.assertEqual(transport.calls[0]["method"], "POST")
+            self.assertNotEqual(transport.calls[0]["payload"]["client_order_id"], legacy_id)
+
+    def test_confirmed_rejection_preserves_position_and_retries_new_id_after_restart(self):
+        now = NOW
+        pair = "ETH/USD"
+        sent = []
+
+        def transport(method, url, headers, payload):
+            self.assertEqual(method, "POST")
+            self.assertEqual(urlsplit(url).hostname, PAPER_HOST)
+            sent.append(payload)
+            if len(sent) == 1:
+                raise HTTPError(url, 429, "rate limited", {}, BytesIO(
+                    b'{"code":42910000,"message":"rate limit from https://example.invalid/?token=private"}'))
+            return {**payload, "status": "filled", "filled_qty": payload["qty"], "filled_avg_price": "96"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = ready(directory)
+            cfg = replace(cfg, crypto_watchlist=(pair,))
+            cfg = replace(cfg, paper_reviewed_config_hash=cfg.review_hash())
+            journal = Journal(cfg.db_path)
+            journal.append(RUN_ID, "crypto_paper_position",
+                           {"pair": pair, "qty": "0.25", "entry": "100"}, key="legacy-eth-position")
+            loop = CryptoPaperLoop(cfg, journal=journal, clock=lambda: now, transport=transport)
+            failed = loop.cycle(watch(now, "98", "98.02", pair=pair))
+            self.assertEqual(failed["orders_submitted"], 0)
+            self.assertEqual(failed["decisions"][-1]["action"], "hold")
+            self.assertEqual(failed["decisions"][-1]["broker_error"], {
+                "http_status": 429, "message": "rate limit exceeded", "broker_code": 42910000,
+            })
+            self.assertNotIn("private", str(journal.events(event_type="crypto_paper_order_rejected")))
+            loop = CryptoPaperLoop(cfg, journal=journal, clock=lambda: now, transport=transport)
+            self.assertEqual(loop.positions[pair]["qty"], Decimal("0.25"))
+            loop.cycle(watch(now, "98", "98.02", pair=pair))
+            self.assertEqual(len(sent), 1)
+            now += timedelta(seconds=60)
+            done = loop.cycle(watch(now, "98", "98.02", pair=pair))
+            self.assertEqual(done["decisions"][-1]["action"], "sell")
+            self.assertEqual(done["decisions"][-1]["price"], "96")
+            self.assertEqual(loop.realized, Decimal("-1"))
+            self.assertNotEqual(sent[0]["client_order_id"], sent[1]["client_order_id"])
+            self.assertEqual(loop.positions, {})
+
+    def test_ambiguous_legacy_sell_reconciles_partial_then_sells_only_remaining(self):
+        now = NOW
+        sent = []
+        legacy_id = _client_id(PAIR, "sell", "100")
+        prior = {"client_order_id": legacy_id, "symbol": PAIR, "side": "sell", "qty": "1"}
+        lookups = [
+            None,
+            {**prior, "status": "partially_filled", "filled_qty": "0.4", "filled_avg_price": "98"},
+            {**prior, "status": "rejected", "filled_qty": "0.4", "filled_avg_price": "98"},
+            {**prior, "status": "canceled", "filled_qty": "0.4", "filled_avg_price": "98"},
+        ]
+
+        def transport(method, url, headers, payload):
+            self.assertEqual(urlsplit(url).hostname, PAPER_HOST)
+            if method == "GET":
+                self.assertEqual(url, PAPER_ORIGIN + "/v2/orders:by_client_order_id?client_order_id=" + legacy_id)
+                result = lookups.pop(0)
+                if result is None:
+                    raise HTTPError(url, 404, "not found", {}, BytesIO(b"{}"))
+                return result
+            sent.append(payload)
+            return {**payload, "status": "filled", "filled_qty": payload["qty"], "filled_avg_price": "97"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = ready(directory)
+            journal = Journal(cfg.db_path)
+            journal.append(RUN_ID, "crypto_paper_position",
+                           {"pair": PAIR, "qty": "1", "entry": "100"}, key="legacy-position")
+            journal.append(RUN_ID, "crypto_paper_order_requested", {"request": prior},
+                           key="crypto-paper-request:" + legacy_id)
+            loop = CryptoPaperLoop(cfg, journal=journal, clock=lambda: now, transport=transport)
+            first = loop.cycle(watch(now, "98", "98.02"))
+            self.assertEqual(first["decisions"][-1]["reason"], "crypto_order_reconciliation_required")
+            self.assertEqual(sent, [])
+            loop.cycle(watch(now, "98", "98.02"))
+            self.assertEqual(len(lookups), 3)
+            now += timedelta(seconds=15)
+            pending = loop.cycle(watch(now, "98", "98.02"))
+            self.assertEqual(pending["decisions"][-1]["action"], "hold")
+            self.assertEqual(loop.positions[PAIR]["qty"], Decimal("1"))
+            now += timedelta(seconds=15)
+            invalid = loop.cycle(watch(now, "98", "98.02"))
+            self.assertEqual(invalid["decisions"][-1]["reason"], "crypto_order_fill_unverified")
+            self.assertEqual(loop.positions[PAIR]["qty"], Decimal("1"))
+            self.assertEqual(sent, [])
+            now += timedelta(seconds=15)
+            partial = loop.cycle(watch(now, "98", "98.02"))
+            self.assertEqual(partial["decisions"][-1]["action"], "sell")
+            self.assertEqual(partial["decisions"][-1]["qty"], "0.4")
+            self.assertEqual(partial["decisions"][-1]["order_status"], "canceled")
+            self.assertEqual(partial["orders_submitted"], 0)
+            loop = CryptoPaperLoop(cfg, journal=journal, clock=lambda: now, transport=transport)
+            self.assertEqual(loop.positions[PAIR]["qty"], Decimal("0.6"))
+            loop.cycle(watch(now, "98", "98.02", age_ms=10_000))
+            self.assertEqual(sent, [])
+            loop.cycle(watch(now, "98", "98.02"))
+            self.assertEqual(sent[0]["qty"], "0.6")
+            self.assertNotEqual(sent[0]["client_order_id"], legacy_id)
+            self.assertEqual(loop.positions, {})
+            self.assertEqual(loop.realized, Decimal("-2.6"))
+
     def test_flag_off_places_no_orders(self):
         transport = Transport()
         with tempfile.TemporaryDirectory() as directory:

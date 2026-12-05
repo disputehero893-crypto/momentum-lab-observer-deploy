@@ -336,6 +336,16 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(exact.complete)
         self.assertIn("coverage_stale", late.blockers)
 
+    def test_paper_session_projection_accepts_bounded_activity_scan_latency(self):
+        self.ingest([])
+        exact = self.ledger.snapshot(session_date=DAY, now="2026-10-16T13:35:20.000000000Z",
+                                     max_age_seconds=15)
+        late = self.ledger.snapshot(session_date=DAY, now="2026-10-16T13:35:20.000000001Z",
+                                    max_age_seconds=15)
+        self.assertTrue(exact.complete)
+        self.assertIn("coverage_stale", late.blockers)
+        self.assertEqual(exact.to_dict()["as_of"], late.to_dict()["as_of"])
+
     def test_future_partial_or_wrong_session_window_fails_closed(self):
         for change, code in [({"window_start": "2026-10-16T13:00:00Z"}, "current_session_window_not_covered"),
                              ({"window_end": "2026-10-16T13:36:00Z", "as_of": "2026-10-16T13:36:00Z"}, "coverage_from_future"),

@@ -9,6 +9,7 @@ import json
 import math
 import re
 import uuid
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener
 
@@ -37,7 +38,8 @@ LEGACY_KEY = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\Z")
 OBSERVATION_ERRORS = frozenset({
     "observation_failed", "broker_unavailable", "market_data_unavailable",
     "ledger_unavailable", "reconciliation_required", "command_poll_failed",
-    "command_invalid", "command_ack_unconfirmed", "publisher_unavailable", "worker_stopping",
+    "command_invalid", "command_ack_unconfirmed", "command_dispatch_failed",
+    "publisher_unavailable", "worker_stopping",
 })
 ERROR_MESSAGES = {
     "request_invalid": "Invalid publisher request",
@@ -45,8 +47,8 @@ ERROR_MESSAGES = {
     "response_invalid": "Publisher response could not be verified",
     "response_too_large": "Publisher response exceeds the size limit",
     "publication_unavailable": "Supabase publication unavailable; local journal remains authoritative",
-    "command_poll_failed": "Command channel unavailable; new entries locally halted",
-    "command_invalid": "Invalid command channel response; new entries locally halted",
+    "command_poll_failed": "Command channel unavailable; execution blocked for this cycle",
+    "command_invalid": "Invalid command channel response; execution blocked for this cycle",
     "command_ack_unconfirmed": "Local halt is durable; cloud acknowledgment could not be verified",
     "local_halt_unavailable": "Durable local halt could not be verified; stop the worker",
 }
@@ -55,9 +57,42 @@ ERROR_MESSAGES = {
 class PublisherError(RuntimeError):
     """A bounded code and fixed message, never a remote response or secret."""
 
-    def __init__(self, code="publication_unavailable"):
+    def __init__(self, code="publication_unavailable", *, cause=None, http_status=None):
         self.code = code if code in ERROR_MESSAGES else "publication_unavailable"
+        self.cause_detail = dispatch_error_detail(cause) if cause is not None else None
+        self.http_status = http_status
         super().__init__(ERROR_MESSAGES[self.code])
+
+
+class _FutureCommandTimestamp(ValueError):
+    pass
+
+
+def dispatch_error_detail(exc):
+    """Keep the useful cause without retaining remote text or a raw traceback."""
+    name = type(exc).__name__
+    result = {"class": name if name.isidentifier() and len(name) <= 64 else "Exception",
+              "message": "Command dispatch raised an unexpected error"}
+    status = None
+    if isinstance(exc, PublisherError):
+        result.update(message=ERROR_MESSAGES[exc.code], publisher_error_code=exc.code)
+        status = exc.http_status
+        if exc.cause_detail is not None:
+            result["cause"] = exc.cause_detail
+    elif isinstance(exc, HTTPError):
+        result["message"] = "Supabase returned an unsuccessful HTTP status"
+        status = exc.code
+    elif isinstance(exc, TimeoutError) or (isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError)):
+        result["message"] = "Command channel request timed out"
+    elif isinstance(exc, OSError):
+        result["message"] = "Command channel I/O failed"
+    elif isinstance(exc, _FutureCommandTimestamp):
+        result["message"] = "Halt command timestamp exceeds the five-second future tolerance"
+    elif isinstance(exc, (ValueError, TypeError, KeyError)):
+        result["message"] = "Command response validation failed"
+    if type(status) is int and 100 <= status <= 599:
+        result["http_status"] = status
+    return result
 
 
 def _uuid(value):
@@ -288,7 +323,7 @@ class Publisher:
             request = Request(url, method=method, headers=headers, data=encoded)
             with build_opener(NoRedirect()).open(request, timeout=10) as response:
                 if not 200 <= response.status < 300:
-                    raise PublisherError()
+                    raise PublisherError(http_status=response.status)
                 body = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(body) > MAX_RESPONSE_BYTES:
                     raise PublisherError("response_too_large")
@@ -298,12 +333,12 @@ class Publisher:
                     raise PublisherError("response_invalid")
                 try:
                     return json.loads(body, object_pairs_hook=_unique_object, parse_constant=_invalid_json_constant)
-                except (ValueError, TypeError, UnicodeError, RecursionError):
-                    raise PublisherError("response_invalid") from None
+                except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+                    raise PublisherError("response_invalid", cause=exc) from None
         except PublisherError:
             raise
-        except Exception:
-            raise PublisherError() from None
+        except Exception as exc:
+            raise PublisherError(cause=exc) from None
 
     def request(self, method, table, params=None, payload=None, *, prefer="return=minimal"):
         allowed = {("POST", "demo_runs"), ("POST", "worker_state"),
@@ -338,8 +373,8 @@ class Publisher:
             return result
         except PublisherError:
             raise
-        except Exception:
-            raise PublisherError() from None
+        except Exception as exc:
+            raise PublisherError(cause=exc) from None
 
     def publish_demo(self, payload):
         if not isinstance(payload, dict) or payload.get("mode") != "demo" or payload.get("provenance") != "synthetic":
@@ -410,8 +445,8 @@ class Publisher:
                 journal.set_kill_switch(True, reason, request_id=key + ":reassert:" + uuid.uuid4().hex, flatten=False)
             if journal.kill_switch().get("enabled") is not True:
                 raise ValueError
-        except Exception:
-            raise PublisherError("local_halt_unavailable") from None
+        except Exception as exc:
+            raise PublisherError("local_halt_unavailable", cause=exc) from None
 
     def _command(self, value, now, *, acknowledged=False):
         if not isinstance(value, dict) or set(value) != set(COMMAND_COLUMNS.split(",")):
@@ -421,30 +456,34 @@ class Publisher:
         created = _time(value["created_at"])
         if (command["owner_id"] != self.owner or command["kind"] != "halt_new_entries"
                 or command["status"] != ("acknowledged" if acknowledged else "queued")
-                or command["error"] is not None or (created - now).total_seconds() > 5):
+                or command["error"] is not None):
             raise ValueError("Invalid halt command")
+        if (created - now).total_seconds() > 5:
+            raise _FutureCommandTimestamp
         if acknowledged:
             ack = _time(command["acknowledged_at"])
-            if ack < created or (ack - now).total_seconds() > 5:
+            if (ack - now).total_seconds() > 5:
+                raise _FutureCommandTimestamp
+            if ack < created:
                 raise ValueError("Invalid halt acknowledgment")
         elif command["acknowledged_at"] is not None:
             raise ValueError("Invalid queued halt command")
         return command
 
     def acknowledge_halts(self, journal):
-        """Fail closed on an unreadable channel and persist before every ack.
+        """Persist a validated halt before acknowledgment and raise on poll errors.
 
         Acknowledgment means new paper entries are locally disabled; it does not
         assert provider order cancellation, closure of positions, or flatness.
-        Caller holds the journal's single-worker lease for this whole operation.
+        Caller holds the journal's single-worker lease and blocks execution for
+        any cycle that encounters a dispatch error.
         """
         try:
             raw = self.request("GET", "paper_commands", {
                 "owner_id": "eq." + self.owner, "kind": "eq.halt_new_entries", "status": "eq.queued",
                 "order": "created_at.asc", "limit": str(MAX_COMMANDS), "select": COMMAND_COLUMNS})
-        except PublisherError:
-            self._halt(journal, "publisher-poll-failed:" + self.owner, "Cloud command channel unavailable")
-            raise PublisherError("command_poll_failed") from None
+        except PublisherError as exc:
+            raise PublisherError("command_poll_failed", cause=exc) from None
         try:
             if not isinstance(raw, list) or len(raw) > MAX_COMMANDS:
                 raise ValueError
@@ -453,9 +492,8 @@ class Publisher:
             if (len({c["id"] for c in commands}) != len(commands)
                     or len({c["nonce"] for c in commands}) != len(commands)):
                 raise ValueError
-        except (ValueError, TypeError, KeyError):
-            self._halt(journal, "publisher-invalid-commands:" + self.owner, "Cloud command validation failed")
-            raise PublisherError("command_invalid") from None
+        except (ValueError, TypeError, KeyError) as exc:
+            raise PublisherError("command_invalid", cause=exc) from None
         acknowledged = []
         for command in commands:
             self._halt(journal, "supabase-command-" + command["id"], "Supabase halt_new_entries command")
@@ -474,8 +512,8 @@ class Publisher:
                         or _time(confirmed["created_at"]) != _time(command["created_at"])
                         or _time(confirmed["acknowledged_at"]) != _time(ack_at)):
                     raise ValueError
-            except (PublisherError, ValueError, TypeError, KeyError):
-                raise PublisherError("command_ack_unconfirmed") from None
+            except (PublisherError, ValueError, TypeError, KeyError) as exc:
+                raise PublisherError("command_ack_unconfirmed", cause=exc) from None
             acknowledged.append(command["id"])
         return acknowledged
 

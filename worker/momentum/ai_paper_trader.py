@@ -531,7 +531,9 @@ class AICryptoPaperLoop(CryptoPaperLoop):
         order = dict(base["order"])
         order["qty"] = format(qty, "f")
         order["anchor"] = "ai:" + str(decision["decision_id"])
-        return {"action": "buy", "order": order, "reason": "ai_enter"}, multiplier
+        fill_context = {key: decision.get(key) for key in ("decision_id", "confidence", "size_fraction")}
+        fill_context["size_multiplier"] = str(multiplier)
+        return {"action": "buy", "order": order, "reason": "ai_enter", "fill_context": fill_context}, multiplier
 
     def cycle(self, watch):
         if getattr(self.config, "crypto_paper_execution_enabled", False) is not True:
@@ -551,6 +553,9 @@ class AICryptoPaperLoop(CryptoPaperLoop):
                 return self._disabled("kill_switch")
 
         now = self._now()
+        pending = self._reconcile_pending(now)
+        if pending:
+            return self._summary(0, [pending])
         risk_cfg = self._risk_cfg()
         limits = self._limits(risk_cfg)
         rows = watch.get("rows") if isinstance(watch, dict) else None
@@ -570,18 +575,20 @@ class AICryptoPaperLoop(CryptoPaperLoop):
         # 1) Deterministic protective stop on every held position (never AI-gated).
         for quote in quotes:
             held = self.positions.get(quote["pair"])
-            if held is None:
+            if held is None or self._retry_wait(quote["pair"], now):
                 continue
-            rule = decide_crypto(quote, [], held, risk_cfg=risk_cfg, exposure=self._exposure(),
-                                 open_positions=len(self.positions), realized_pnl=self.realized,
-                                 min_rise=min_rise_from_config(self.config))
+            rule = self._exit_retry(quote, held, risk_cfg) or decide_crypto(
+                quote, [], held, risk_cfg=risk_cfg, exposure=self._exposure(), open_positions=len(self.positions),
+                realized_pnl=self.realized, min_rise=min_rise_from_config(self.config))
             if rule["action"] == "sell":
-                return self._sell(quote, rule, limits, "stop_hit", decisions)
+                return self._sell(quote, rule, limits, rule["reason"], decisions)
 
         # 2) Use a fresh AI decision (at most one order per cycle), exits first.
         ordered = sorted(quotes, key=lambda q: q["pair"] not in self.positions)
         for quote in ordered:
             pair = quote["pair"]
+            if self._retry_wait(pair, now):
+                continue
             decision, why = self.trader.take(pair, quote)
             if decision is None:
                 row = {"pair": pair, "action": "hold", "reason": why}
@@ -600,21 +607,18 @@ class AICryptoPaperLoop(CryptoPaperLoop):
                     "symbol": pair, "side": "sell", "type": "market", "time_in_force": "ioc",
                     "qty": format(held["qty"], "f"), "price": format(quote["bid"], "f"), "protective": True}}
                 return self._sell(quote, rule, limits, "ai_exit", decisions)
-            if decision["action"] == "enter" and held is None:
+            if (decision["action"] == "enter" and held is None
+                    and not any(position.get("exit_due") for position in self.positions.values())):
                 built, extra = self._ai_buy(quote, decision, risk_cfg)
                 if built is None:
                     decisions.append({"pair": pair, "action": "hold", "reason": extra})
                     continue
                 try:
-                    result = self._submit(built, quote, limits)
+                    row = self._submit(built, quote, limits)
                 except CryptoPaperError as exc:
-                    decisions.append({"pair": pair, "action": "hold", "reason": str(exc)})
+                    decisions.append(self._error_decision(pair, "buy", exc))
                     return self._summary(orders, decisions)
-                held = self.positions[pair]
-                self.trader.book.record_entry(pair, decision, qty=held["qty"], price=held["entry"],
-                                              client_order_id=(result.get("request") or {}).get("client_order_id"),
-                                              size_multiplier=str(extra))
-                decisions.append({"pair": pair, "action": "buy", "reason": "ai_enter"})
+                decisions.append(row)
                 return self._summary(orders + 1, decisions)
             decisions.append({"pair": pair, "action": "hold", "reason": "ai_" + decision["action"]})
 
@@ -629,14 +633,25 @@ class AICryptoPaperLoop(CryptoPaperLoop):
 
     def _sell(self, quote, rule, limits, reason, decisions):
         pair = quote["pair"]
-        try:
-            self._submit(rule, quote, limits)
-        except CryptoPaperError as exc:
-            decisions.append({"pair": pair, "action": "hold", "reason": str(exc)})
+        if quote["age_ms"] > self._risk_cfg().max_quote_age_seconds * 1000:
+            decisions.append({"pair": pair, "action": "hold", "reason": "stale_quote"})
             return self._summary(0, decisions)
-        self.trader.book.record_exit(pair, exit_price=quote["bid"], exit_reason=reason)
-        decisions.append({"pair": pair, "action": "sell", "reason": reason})
+        try:
+            row = self._submit({**rule, "reason": reason}, quote, limits)
+        except CryptoPaperError as exc:
+            decisions.append(self._error_decision(pair, "sell", exc))
+            return self._summary(0, decisions)
+        decisions.append(row)
         return self._summary(1, decisions)
+
+    def _on_fill(self, pair, pending, fill):
+        if fill["side"] == "buy" and pending.get("reason") == "ai_enter":
+            self.trader.book.record_entry(pair, pending, qty=Decimal(fill["qty"]),
+                                          price=Decimal(fill["price"]), client_order_id=fill["client_order_id"],
+                                          size_multiplier=pending.get("size_multiplier"))
+        elif fill["side"] == "sell" and pair not in self.positions:
+            self.trader.book.record_exit(pair, exit_price=Decimal(fill["price"]),
+                                         exit_reason=pending.get("reason") or "stop_hit")
 
 
 def build_ai_crypto_loop(config, *, journal, clock=None, transport=None):

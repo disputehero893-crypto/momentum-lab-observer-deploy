@@ -20,6 +20,7 @@ from .alpaca import PaperClient, PaperDisabled, assert_paper_broker_url, fill_re
 from .config import PAPER_API_HOST
 from .data import SnapshotBuilder
 from .journal import Journal
+from .ledger import paper_session_ledger_valid
 from .observation import ObservationError, _account_identity
 from .session import PaperSession
 
@@ -37,10 +38,6 @@ def kill_latched(journal):
     if not isinstance(switch, dict):
         return True
     return bool(switch.get("enabled") or switch.get("flatten_requested"))
-
-
-def ledger_ready(ledger):
-    return isinstance(ledger, dict) and ledger.get("complete") is True and ledger.get("environment", "paper") == "paper"
 
 
 def production_session_ledger(config, provider, clock):
@@ -198,7 +195,7 @@ class PaperTradingWorker:
             broker_url=self.broker_url, broker_url_error=self.broker_url_error)
 
     def _ledger_ready(self, ledger):
-        return ledger_ready(ledger)
+        return paper_session_ledger_valid(ledger, self.clock())
 
     def cycle(self, *, snapshots=None, session_ledger=None):
         if not self._active or self.stop_event.is_set():

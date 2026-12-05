@@ -1,4 +1,4 @@
-"""All day-trade profiles are OFF by default and the current reviewed hash is unchanged."""
+"""Day-trade profiles are opt-in and the paper review hash binds the selected configuration."""
 from datetime import datetime, timezone
 import unittest
 
@@ -8,15 +8,15 @@ from momentum.presets import APPROVED_PAPER_PROFILES
 from momentum.risk import RiskConfig, RiskManager
 from momentum.strategy import load_strategy
 
-# Golden hashes computed on main d1f19207 before this change.
-DEFAULT_HASH = "fa2211f50761a1eabf0cebc00c03f1fbc7e964d1bd58df9fcb166b5a43c4e42c"
-EMPTY_ENV_HASH = "5e03eaff1ddfd826b6f92079fbce4de7eef562776f48b0accca5bbe2454308e2"
+# Golden hashes for the current stock risk profile.
+DEFAULT_HASH = "2fd92ffeec6dabfa9156cd32a23bbfbd1ada15517da8543e17501b12bd32f3a8"
+EMPTY_ENV_HASH = "967ee2aa1c10fe71af86c7133b1219c9b98a5c30519a0e3695a3390b1bb4ad49"
 # Same shape as the reviewed hosted worker (stock watchlist + armed crypto paper), no secrets.
 HOSTED_SHAPE_ENV = {"MOMENTUM_MODE": "paper", "WATCHLIST": "AAPL,MSFT,SPY",
                     "CRYPTO_WATCHLIST": "BTC/USD,ETH/USD,SOL/USD", "CRYPTO_PAPER_EXECUTION_ENABLED": "true"}
-HOSTED_SHAPE_HASH = "2e443731843a50fe8b51cf520f5c4764cdafd6c2dafcf5f29131d1cfd0daaba5"
-# The same hosted shape with DAY_TRADE_PROFILE=small_cap_candle_patterns_iex_v1 (NOT selected anywhere).
-CANDLE_IEX_HOSTED_SHAPE_HASH = "2545caf816d02cbd839720d1790af9b91b5989c9caa0f6f4127809a107b2874c"
+HOSTED_SHAPE_HASH = "ecf1ef66c9baf008608a3394ed5493c14da326f4c500dfb9a808860cea775e2f"
+# The same hosted shape with DAY_TRADE_PROFILE=small_cap_candle_patterns_iex_v1.
+CANDLE_IEX_HOSTED_SHAPE_HASH = "d83ed0aff7de799ebbcb0feca0c467c3b05e390bb668c492251c13b0b997d806"
 
 
 class OffByDefaultTests(unittest.TestCase):
@@ -27,7 +27,7 @@ class OffByDefaultTests(unittest.TestCase):
         self.assertFalse(dtp.RUNTIME_WIRED)
         self.assertEqual(load_strategy().preset, "liquid_large_cap_iex_v2")
 
-    def test_reviewed_hash_unchanged_for_current_default_config(self):
+    def test_profile_off_aliases_share_the_default_review_hash(self):
         self.assertEqual(Config().review_hash(), DEFAULT_HASH)
         self.assertEqual(Config.from_env({}).review_hash(), EMPTY_ENV_HASH)
         self.assertEqual(Config.from_env(HOSTED_SHAPE_ENV).review_hash(), HOSTED_SHAPE_HASH)

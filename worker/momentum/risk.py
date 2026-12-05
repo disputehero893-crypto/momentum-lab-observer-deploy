@@ -14,7 +14,7 @@ from typing import Any, Mapping
 
 from .models import (Decision, InputError, NY, PROFILE, Quote, config_fingerprint, decimal_value,
                      integer_value, plain, positive_decimal, session_date, timestamp)
-from .presets import APPROVED_PAPER_PROFILES
+from .presets import APPROVED_PAPER_PROFILES, PROFILE_LIQUID_IEX_V2
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,13 @@ class RiskConfig:
     max_spread: Decimal = Decimal("0.05")
     max_spread_bps: Decimal = Decimal("100")
     min_reward_r: Decimal = Decimal("2")
+
+    @classmethod
+    def for_stock_strategy(cls, strategy, overrides):
+        if strategy.profile == PROFILE_LIQUID_IEX_V2:
+            return cls(**{"max_spread": strategy.max_spread, "max_spread_bps": strategy.max_spread_bps,
+                          **overrides})
+        return cls(**overrides)
 
     @property
     def config_id(self) -> str:

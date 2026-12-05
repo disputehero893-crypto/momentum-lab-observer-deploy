@@ -10,6 +10,7 @@ import unittest
 from momentum.alpaca import BrokerError, PaperClient, PaperDisabled
 from momentum.candle_patterns import PatternSignal
 from momentum.config import Config
+from momentum.day_trade_core import DTBar
 from momentum.day_trade_session import (REQUESTED, DayTradeEquitySession, DayTradeScope, day_trade_claims,
                                         foreign_filter)
 from momentum.journal import Journal
@@ -46,6 +47,9 @@ class Broker:
 
     def __init__(self):
         self.now = NOW
+        self.calendar_reads = 0
+        self.close = "16:00"
+        self.calendar_error = None
         self.orders = {}
         self.positions = []
         self.posts = []
@@ -79,7 +83,10 @@ class Broker:
             self.deletes.append(path)
             return None
         if path == "/v2/calendar":
-            return [{"date": q["start"], "open": "09:30", "close": "16:00"}]
+            self.calendar_reads += 1
+            if self.calendar_error:
+                raise self.calendar_error
+            return [{"date": q["start"], "open": "09:30", "close": self.close}] if self.close else []
         if path == "/v2/stocks/snapshots":
             t = (self.now - timedelta(seconds=1)).isoformat()
             return {s: {"latestQuote": {"bp": self.bid, "ap": self.ask, "t": t}} for s in q["symbols"].split(",")}
@@ -119,7 +126,8 @@ def config(directory, **changes):
     return replace(cfg, paper_reviewed_config_hash=cfg.review_hash())
 
 
-LEDGER = {"complete": True, "realized_pnl": "0", "fees": "0", "environment": "paper"}
+LEDGER = {"complete": True, "realized_pnl": "0", "fees": "0", "environment": "paper",
+          "source": "synthetic", "session_date": "2026-11-24", "as_of": NOW.isoformat()}
 
 
 class DayTradeSessionTests(unittest.TestCase):
@@ -165,6 +173,59 @@ class DayTradeSessionTests(unittest.TestCase):
         self.assertEqual(self.journal.events(event_type="paper_order_requested"), [])  # not a large-cap order
         self.assertIn(PROFILE_ID, APPROVED_PAPER_PROFILES)
 
+    def test_scanner_uses_normal_and_early_close_entry_cutoffs(self):
+        for close, hour in (("16:00", 20), ("13:00", 17)):
+            with self.subTest(close=close):
+                self.broker.close = close
+                self.broker.now = NOW.replace(hour=hour, minute=29)
+                s = self.session()
+                s.cycle(execute=False, session_ledger=LEDGER)
+                self.assertIsNotNone(s.take_scan_event())
+                self.broker.now += timedelta(minutes=1)
+                s.cycle(execute=False, session_ledger=LEDGER)
+                self.assertIsNone(s.take_scan_event())
+
+    def test_no_scan_on_weekend_or_calendar_holiday(self):
+        self.broker.now = NOW.replace(day=28)
+        s = self.session()
+        self.assertFalse(s.cycle(execute=True, session_ledger=LEDGER)["active"])
+        self.assertIsNone(s.take_scan_event())
+        self.assertEqual(self.broker.calendar_reads, 0)
+        self.broker.now = NOW.replace(day=26)
+        self.broker.close = None
+        self.assertFalse(s.cycle(execute=True, session_ledger=LEDGER)["active"])
+        self.assertIsNone(s.take_scan_event())
+        self.assertEqual(self.broker.calendar_reads, 1)
+        self.assertEqual(self.broker.posts, [])
+
+    def test_calendar_failure_blocks_scan_then_recovers(self):
+        self.broker.calendar_error = BrokerError("synthetic calendar error", 503)
+        s = self.session()
+        self.assertIn("day_trade_calendar_unavailable", s.cycle(execute=True, session_ledger=LEDGER)["errors"])
+        self.assertIsNone(s.take_scan_event())
+        self.assertEqual(self.broker.posts, [])
+        self.broker.calendar_error = None
+        self.broker.now += timedelta(seconds=5)
+        s.cycle(execute=False, session_ledger=LEDGER)
+        self.assertEqual(self.broker.calendar_reads, 1)
+        self.broker.now += timedelta(seconds=55)
+        self.assertNotIn("day_trade_calendar_unavailable", s.cycle(execute=False, session_ledger=LEDGER)["errors"])
+        self.assertIsNotNone(s.take_scan_event())
+
+    def test_entry_that_reaches_submission_after_cutoff_is_rejected(self):
+        s = self.session()
+        screen = s._screen
+
+        def crossing_cutoff(*args):
+            result = screen(*args)
+            self.broker.now = self.broker.now.replace(hour=20, minute=30)
+            return result
+
+        s._screen = crossing_cutoff
+        out = s.cycle(execute=True, session_ledger=LEDGER)
+        self.assertEqual(out["actions"][0]["error"], "after_entry_cutoff")
+        self.assertEqual(self.broker.posts, [])
+
     def test_account_wide_exposure_blocks_the_entry(self):
         # A large-cap position already uses most of the $1,000 exposure cap.
         self.broker.positions = [{"symbol": "DEMO-A", "side": "long", "qty": "90", "avg_entry_price": "10",
@@ -174,7 +235,7 @@ class DayTradeSessionTests(unittest.TestCase):
         self.assertEqual(out["actions"][0]["paper_intent_reason"], "exposure_limit")
 
     def test_daily_loss_kill_switch_and_unarmed_place_nothing(self):
-        out = self.session().cycle(execute=True, session_ledger={**LEDGER, "realized_pnl": "-75"})
+        out = self.session().cycle(execute=True, session_ledger={**LEDGER, "realized_pnl": "-74", "fees": "1"})
         self.assertEqual(out["actions"][0]["paper_intent_reason"], "daily_loss_limit")
         s = self.session()
         out = s.cycle(execute=False, session_ledger=LEDGER)
@@ -184,6 +245,25 @@ class DayTradeSessionTests(unittest.TestCase):
         out = self.session().cycle(execute=True, session_ledger=LEDGER)
         self.assertEqual(self.broker.posts, [])
         out = self.session().cycle(execute=True, session_ledger=None)   # ledger incomplete
+        self.assertEqual(self.broker.posts, [])
+
+    def test_entry_that_reaches_submission_after_ledger_expiry_is_rejected(self):
+        s = self.session()
+        screen = s._screen
+
+        def aging_ledger(*args):
+            result = screen(*args)
+            self.broker.now += timedelta(seconds=16)
+            return result
+
+        s._screen = aging_ledger
+        out = s.cycle(execute=True, session_ledger=LEDGER)
+        self.assertEqual(out["actions"][0]["error"], "complete_current_session_pnl_and_fee_ledger_missing")
+        self.assertEqual(self.broker.posts, [])
+
+    def test_entry_respects_shared_daily_loss_headroom_after_fees(self):
+        out = self.session().cycle(execute=True, session_ledger={**LEDGER, "realized_pnl": "-69", "fees": "1"})
+        self.assertEqual(out["actions"][0]["paper_intent_reason"], "daily_loss_remaining_insufficient")
         self.assertEqual(self.broker.posts, [])
 
     def test_fill_then_protective_exit_at_bid_even_when_halted(self):
@@ -200,6 +280,14 @@ class DayTradeSessionTests(unittest.TestCase):
         self.assertEqual(len(sells), 1, out)
         self.assertEqual((sells[0]["limit_price"], sells[0]["qty"]), ("9.90", self.broker.posts[0]["qty"]))
         self.assertFalse(sells[0]["extended_hours"])
+        self.assertEqual(out["exit_fills"], [])
+        action = next(action for action in out["actions"] if action["kind"] == "day_trade_exit")
+        sell_id = sells[0]["client_order_id"]
+        self.assertEqual(action["client_order_id"], sell_id)
+        self.broker.fill(sell_id, price="9.90")
+        out = self.session().cycle(execute=False, session_ledger=LEDGER)
+        self.assertEqual([(fill["client_order_id"], fill["qty"], fill["price"], fill["status"])
+                          for fill in out["exit_fills"]], [(sell_id, int(sells[0]["qty"]), "9.90", "filled")])
 
     def test_restart_rebuilds_the_position_from_journal_and_broker(self):
         self.session().cycle(execute=True, session_ledger=LEDGER)
@@ -209,6 +297,62 @@ class DayTradeSessionTests(unittest.TestCase):
         self.assertIn(SYM, fresh.engine.positions)
         self.assertEqual(out["errors"], [])
         self.assertEqual(fresh.exposure()[1], 1)
+
+    def test_early_close_flatten_runs_at_cutoff_with_stale_entry_ledger(self):
+        self.broker.close = "13:00"
+        s = self.session()
+        s.cycle(execute=True, session_ledger=LEDGER)
+        self.broker.fill(self.broker.posts[0]["client_order_id"])
+        self.broker.now = NOW.replace(hour=17, minute=49, second=59)
+        s.cycle(execute=True, session_ledger=LEDGER)
+        self.assertEqual([order["side"] for order in self.broker.posts], ["buy"])
+        self.broker.now += timedelta(seconds=1)
+        trigger = DTBar.from_mapping(SYM, {"t": self.broker.now - timedelta(minutes=1), "o": "10.25",
+                                           "h": "10.50", "l": "10.20", "c": "10.48", "v": 100})
+        self.assertEqual(s.engine._manage_bar(trigger, None)[0].intent["reason"], "first_target_half")
+        s._bars = lambda *args: [trigger]
+        s.engine.on_bar = lambda bar: s.engine._manage_bar(bar, None)
+        out = s.cycle(execute=True, session_ledger=LEDGER)
+        self.assertEqual([x["reasons"] for x in out["decisions"] if x["accepted"]],
+                         [["exit", "session_flatten"]])
+        self.assertEqual([(order["side"], order["qty"]) for order in self.broker.posts],
+                         [("buy", self.broker.posts[0]["qty"]), ("sell", self.broker.posts[0]["qty"])])
+
+    def test_early_close_cancels_working_partial_exit_before_full_flatten(self):
+        self.broker.close = "13:00"
+        s = self.session()
+        s.cycle(execute=True, session_ledger=LEDGER)
+        self.broker.fill(self.broker.posts[0]["client_order_id"])
+        self.broker.now = NOW.replace(hour=17, minute=49, second=59)
+        trigger = DTBar.from_mapping(SYM, {"t": self.broker.now - timedelta(minutes=1), "o": "10.25",
+                                           "h": "10.50", "l": "10.20", "c": "10.48", "v": 100})
+        s._bars = lambda *args: [trigger]
+        s.engine.on_bar = lambda bar: s.engine._manage_bar(bar, None)
+        s.cycle(execute=True, session_ledger=LEDGER)
+        partial = self.broker.posts[-1]
+        self.assertLess(int(partial["qty"]), int(self.broker.posts[0]["qty"]))
+        self.broker.now += timedelta(seconds=1)
+        out = s.cycle(execute=True, session_ledger=LEDGER)
+        self.assertEqual(out["actions"][-1]["skipped"], "partial_exit_canceled_for_flatten")
+        self.assertEqual(len(self.broker.deletes), 1)
+        self.assertEqual(len(self.broker.posts), 2)
+        self.broker.orders[partial["client_order_id"]]["status"] = "canceled"
+        self.broker.now += timedelta(seconds=1)
+        s.cycle(execute=True, session_ledger=LEDGER)
+        self.assertEqual(self.broker.posts[-1]["qty"], self.broker.posts[0]["qty"])
+
+    def test_exit_is_blocked_when_broker_positions_do_not_reconcile(self):
+        s = self.session()
+        s.cycle(execute=True, session_ledger=LEDGER)
+        self.broker.fill(self.broker.posts[0]["client_order_id"])
+        s.cycle(execute=False, session_ledger=LEDGER)
+        self.broker.positions[0]["qty"] = "1"
+        self.broker.now += timedelta(seconds=30)
+        self.broker.bid, self.broker.ask = "9.90", "9.91"
+        out = s.cycle(execute=True, session_ledger=LEDGER)
+        self.assertIn("day_trade_position_mismatch_or_unowned_position", out["errors"])
+        self.assertEqual(out["actions"][-1]["skipped"], "paper_position_not_reconciled")
+        self.assertEqual([order["side"] for order in self.broker.posts], ["buy"])
 
     def test_unowned_position_outside_the_watchlist_blocks_entries_only_here(self):
         self.broker.positions = [{"symbol": "ZZZZ", "side": "long", "qty": "5", "avg_entry_price": "3",

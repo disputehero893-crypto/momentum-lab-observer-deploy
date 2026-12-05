@@ -18,7 +18,7 @@ from .alpaca import PaperClient, parse_time
 from .data import SnapshotBuilder
 from .customer_settings import PaperSettingsBinding, SettingsBindingError
 from .journal import Journal
-from .ledger import AccountingLedger
+from .ledger import AccountingLedger, PAPER_SESSION_LEDGER_MAX_AGE_SECONDS
 from .models import NY
 from .observation import _account_identity, _baseline, auto_opening_baseline
 from .session import PaperSession
@@ -71,7 +71,8 @@ class ExecutionAccounting:
         ledger = AccountingLedger(cfg.db_path, account_id=account_id)
         ledger.ingest_batch(batch.records, batch_id="autopilot-"+uuid.uuid4().hex, coverage=coverage)
         result = ledger.snapshot(session_date=self.clock().astimezone(NY).date().isoformat(),
-            now=self.clock(), cost_policy=cfg.accounting_cost_policy).to_dict()
+            now=self.clock(), cost_policy=cfg.accounting_cost_policy,
+            max_age_seconds=PAPER_SESSION_LEDGER_MAX_AGE_SECONDS).to_dict()
         result["completeness_certification"] = certification.to_dict()
         return result
 

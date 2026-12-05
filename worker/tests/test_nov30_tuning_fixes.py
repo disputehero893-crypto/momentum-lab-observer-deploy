@@ -24,7 +24,7 @@ CRYPTO_BASE = {
     "CRYPTO_PAPER_EXECUTION_ENABLED": "true",
 }
 
-# Inferred live shape used for 2952f192… / cba6e18e… (dummy keys only).
+# Hosted paper shape, with dummy keys.
 PROD_SHAPE = {
     "MOMENTUM_MODE": "paper",
     "PAPER_TRADING_ENABLED": "true",
@@ -42,6 +42,7 @@ PROD_SHAPE = {
     "OANDA_PRACTICE_ORDERS_ENABLED": "false",
     "CRYPTO_MAX_QUOTE_AGE_SECONDS": "10",
 }
+PROD_SHAPE_HASH = "75a13c1f425e84191423dc87df0c30d665d2f19215b24de33a7f46e7edd920c6"
 
 
 def _quote(mid="100", age_ms=100):
@@ -248,14 +249,11 @@ class ScannerPicksTests(unittest.TestCase):
 
 
 class HashStabilityTests(unittest.TestCase):
-    def test_hosted_shape_and_current_prod_hashes_unchanged_at_defaults(self):
+    def test_current_paper_defaults_match_the_expected_review_hashes(self):
         self.assertEqual(Config.from_env(HOSTED_SHAPE_ENV).review_hash(), HOSTED_SHAPE_HASH)
         current = Config.from_env(PROD_SHAPE)
-        self.assertEqual(
-            current.review_hash(),
-            "cba6e18eafeac24467c7bf37e713b45452a3fc6cf472e0c9515771c340d01b29",
-        )
-        # New knobs at default (or unset) do not move the live hash.
+        self.assertEqual(current.review_hash(), PROD_SHAPE_HASH)
+        # Setting a knob to its default keeps the same paper review hash.
         same = Config.from_env({**PROD_SHAPE, "CRYPTO_MOMENTUM_MIN_RISE_PCT": "0.5"})
         self.assertEqual(same.review_hash(), current.review_hash())
 
@@ -266,10 +264,7 @@ class HashStabilityTests(unittest.TestCase):
             "CRYPTO_MOMENTUM_MIN_RISE_PCT": "0.20",
             "STOCK_MAX_TRADE_AGE_SECONDS": "15",
         })
-        self.assertNotEqual(
-            proposed.review_hash(),
-            "cba6e18eafeac24467c7bf37e713b45452a3fc6cf472e0c9515771c340d01b29",
-        )
+        self.assertNotEqual(proposed.review_hash(), PROD_SHAPE_HASH)
 
 
 if __name__ == "__main__":

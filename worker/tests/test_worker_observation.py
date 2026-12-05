@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from momentum.activities import fetch_activities
@@ -187,16 +188,45 @@ class ObservationTests(unittest.TestCase):
                 self.assertTrue(restarted.cycle()["halted"])
             self.assertEqual(sum(row["event_type"] == "kill_switch_changed" for row in Journal(fixture.config.db_path).events()), 1)
 
-    def test_dispatch_failure_latches_without_reading_broker_or_echoing_upstream_error(self):
+    def test_dispatch_failure_blocks_the_cycle_and_healthy_poll_recovers(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Fixture(directory)
             fixture.cloud.failed = True
-            with fixture.worker() as worker:
+            with fixture.worker() as worker, patch.object(worker, "_maybe_crypto_paper") as crypto:
+                crypto.return_value = None
                 result = worker.cycle()
                 self.assertEqual(result["error_code"], "command_dispatch_failed")
-                self.assertTrue(result["halted"])
+                self.assertFalse(result["halted"])
                 self.assertEqual(fixture.account_reads, 0)
+                crypto.assert_not_called()
+                detail = result["command_dispatch_error"]
+                self.assertEqual(detail["poll"], "before_evaluation")
+                self.assertEqual(detail["class"], "RuntimeError")
+                event = worker.journal.event_by_key("observe-cycle:" + result["cycle_id"])
+                self.assertEqual(event["payload"]["command_dispatch_error"], detail)
                 self.assertNotIn("FAKE-SENSITIVE", json.dumps(result))
+                self.assertNotIn("FAKE-SENSITIVE", json.dumps(event))
+                fixture.cloud.failed = False
+                self.assertIsNone(worker.cycle()["error_code"])
+                self.assertGreater(fixture.account_reads, 0)
+                crypto.assert_called_once()
+                self.assertEqual(worker.journal.events(event_type="kill_switch_changed"), [])
+
+    def test_failed_second_dispatch_blocks_crypto_and_preserves_emergency_flatten(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(directory)
+            with fixture.worker() as worker, patch.object(worker, "_maybe_crypto_paper") as crypto:
+                worker.journal.set_kill_switch(True, "operator emergency", flatten=True)
+                with patch.object(fixture.cloud, "acknowledge_halts",
+                                  side_effect=[[], TimeoutError("FAKE-SENSITIVE")]):
+                    result = worker.cycle()
+                self.assertGreater(fixture.account_reads, 0)
+                self.assertEqual(result["command_dispatch_error"]["poll"], "after_evaluation")
+                self.assertEqual(result["command_dispatch_error"]["class"], "TimeoutError")
+                self.assertEqual(worker.journal.kill_switch(), {
+                    "enabled": True, "flatten_requested": True, "reason": "operator emergency"})
+                self.assertEqual(len(worker.journal.events(event_type="kill_switch_changed")), 1)
+                crypto.assert_not_called()
 
     def test_account_switch_cannot_rebind_persistent_journal(self):
         with tempfile.TemporaryDirectory() as directory:

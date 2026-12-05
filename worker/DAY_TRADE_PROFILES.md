@@ -193,25 +193,28 @@ what we have and by watching candles for patterns". Research and sources:
   (engine), `momentum/candle_replay.py` (offline replay). Tests:
   `tests/test_candle_patterns.py`, `tests/test_small_cap_candle_patterns_iex_v1.py`,
   `tests/test_candle_replay.py`.
-* Gate: price $2-$20, FMP float < 20M, up >= 10%, IEX pace RVOL >= 3x (the movers
-  scanner's same-feed RVOL divided by the share of a normal day already traded),
-  news preferred (`catalyst_policy="require"` makes it mandatory).
+* Gate: price $2-$20, verified FMP float < 20M, up >= 10%, and IEX pace RVOL >= 2x.
+  Pace RVOL is the scanner's same-feed RVOL divided by the share of a normal day
+  already traded. News is preferred (`catalyst_policy="require"` makes it mandatory).
 * Entry: one of bull flag, first pullback, micro pullback (1m), 5-minute
   opening-range breakout, VWAP reclaim or higher-low breakout; the trigger bar must
   close over the level with a strong close or bullish engulfing (or a hammer at
-  the pullback low) and an in-session IEX volume surge (>= 1.5x 1m / 1.2x 5m of
-  its own recent bars). 09:35-11:30 ET only; skipped when fewer than 60% of the
-  last 10 minutes printed an IEX bar.
+  the pullback low) and an in-session IEX volume surge (>= 1.25x on 1m or 1.10x
+  on 5m versus its own recent bars). Bull flags require a 2.5% impulse on 1m
+  or 4% on 5m and allow a 55% retracement. Entries start at 09:35 ET and end
+  30 minutes before the exchange close. At least half of the expected bars must
+  have printed within the recent 10-minute coverage window.
 * Exits and risk: stop one tick under the pattern low (3 cents to 4% of price, 8% on 5m);
   half at 2R then stop to entry; runner exits on a close under the 9-EMA; session
-  flatten; three losses in a row ends the day; global caps ($25/trade, $75/day,
+  flatten begins 10 minutes before the exchange close; three losses in a row
+  ends the day; global caps ($25/trade, $75/day,
   $1,000 notional, one position, 5 trades/day).
-* Blockers when selected: `day_trade_profile_runtime_not_wired` (until the #57
-  wiring), `float_provider_missing`, `gainers_scanner_missing`. News is optional
-  and `ALPACA_DATA_FEED=iex` is allowed (so is `sip`).
-* Hash: unchanged while `DAY_TRADE_PROFILE` is empty. If it were selected on the
-  hosted shape the reviewed hash would become
-  `2545caf816d02cbd839720d1790af9b91b5989c9caa0f6f4127809a107b2874c` (pinned in `tests/test_day_trade_profiles.py`).
+* Blockers when selected: `float_provider_missing`, `gainers_scanner_missing`,
+  or unavailable exchange calendar. News is optional and `ALPACA_DATA_FEED=iex`
+  is allowed (so is `sip`).
+* The selected profile's effective parameters contribute to the reviewed
+  paper configuration hash. Reapprove the paper configuration after changing
+  the entry window or thresholds.
 
 ### Offline replay
 

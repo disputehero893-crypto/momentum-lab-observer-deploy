@@ -4,12 +4,19 @@ Failures never raise into the observation cycle. This module never places orders
 """
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import logging
+import re
+from time import monotonic
 
 from .models import NY
 from .paper_run_logging import DisabledPaperRunLogger, PaperRunLoggingError, create_paper_run_logger
 
 LOG = logging.getLogger("momentum.paper_run_hooks")
+CRYPTO_RECONCILIATION_REASONS = frozenset({
+    "crypto_order_pending", "crypto_order_reconciliation_required", "crypto_order_identity_unverified",
+    "crypto_order_fill_unverified", "crypto_order_position_mismatch", "crypto_order_lookup_failed",
+})
 
 
 def attach_logger(worker):
@@ -21,12 +28,31 @@ def attach_logger(worker):
         worker.paper_run_logger = DisabledPaperRunLogger(reason=exc.code)
 
 
-def start_session(worker):
+def start_session(worker, *, retry=False):
     logger = getattr(worker, "paper_run_logger", None)
-    if logger is None:
+    if logger is None or not logger.enabled:
         return None
+    if not retry:
+        worker._paper_run_started_at = worker.clock()
+        worker._paper_run_recovery_pending = getattr(worker, "journal", None) is not None
+    started_at = worker._paper_run_started_at
+    worker._paper_run_retry_at = monotonic() + 60
+    if worker._paper_run_recovery_pending:
+        try:
+            # The worker already owns this journal's lease. Do not close runs
+            # owned by another journal, even if the same cloud owner uses both.
+            instances = {event["payload"].get("instance_id") for event in
+                         worker.journal.events("paper-observation", event_type="observation_started")}
+            instances.discard(worker.instance_id)
+            instances.discard(None)
+            logger.close_interrupted_runs(instances, completed_at=started_at)
+            worker._paper_run_recovery_pending = False
+        except Exception as exc:
+            LOG.warning("paper run recovery failed: %s", type(exc).__name__)
+    if retry and logger.run_id:
+        return logger.run_id
     try:
-        day = worker.clock().astimezone(NY).date().isoformat()
+        day = started_at.astimezone(NY).date().isoformat()
         strategy = getattr(getattr(worker, "session", None), "strategy", None)
         strategy_version = getattr(strategy, "preset", None) or getattr(strategy, "profile", None) or "unknown"
         return logger.start_run(
@@ -36,6 +62,7 @@ def start_session(worker):
             config_hash=worker.config.review_hash() if hasattr(worker.config, "review_hash") else None,
             summary={"instance_id": worker.instance_id,
                      "runtime": "serve_paper" if getattr(worker, "stock_execution", False) else "observation_only"},
+            started_at=started_at,
         )
     except Exception as exc:
         LOG.warning("paper run start_run failed: %s", type(exc).__name__)
@@ -46,7 +73,9 @@ def _feed_state(worker, logger):
     """Per-run dedupe memory so unchanged skips/blockers are not re-written every cycle."""
     state = getattr(worker, "_paper_feed_state", None)
     if not isinstance(state, dict) or state.get("run_key") != logger.run_key:
-        state = {"run_key": logger.run_key, "blockers": None, "skip": {}}
+        state = {"run_key": logger.run_key, "blockers": None, "skip": {}, "crypto_refusals": {},
+                 "crypto_fills": {}, "crypto_fill_seq": 0,
+                 "day_trade_orders": set(), "day_trade_exits": set()}
         worker._paper_feed_state = state
     return state
 
@@ -65,15 +94,65 @@ def _window_payload(decision):
     return payload
 
 
+def _confirmed_crypto_fill(decision):
+    if not isinstance(decision, dict):
+        return False
+    client_id = decision.get("client_order_id")
+    if (decision.get("action") not in {"buy", "sell"} or decision.get("side") != decision["action"]
+            or not isinstance(client_id, str) or not re.fullmatch(r"mlab_[A-Za-z0-9]{1,40}", client_id)
+            or decision.get("order_status") not in {"filled", "canceled", "expired"}):
+        return False
+    try:
+        qty, price = (Decimal(str(decision[key])) for key in ("qty", "price"))
+    except (InvalidOperation, KeyError, ValueError):
+        return False
+    return qty.is_finite() and qty > 0 and price.is_finite() and price > 0
+
+
+def _queue_crypto_fills(worker, state, decisions, occurred_at):
+    pending = state["crypto_fills"]
+    for decision in decisions:
+        if _confirmed_crypto_fill(decision):
+            pending.setdefault(decision["client_order_id"], (decision, occurred_at, None))
+    journal = getattr(worker, "journal", None)
+    if journal is None:
+        return
+    for event in journal.events("crypto-paper", after=state["crypto_fill_seq"], event_type="crypto_paper_position"):
+        payload = event["payload"]
+        fill = payload.get("fill") if isinstance(payload, dict) else None
+        if _confirmed_crypto_fill(fill) and fill["client_order_id"] == payload.get("client_order_id"):
+            client_id = fill["client_order_id"]
+            marker = "crypto-paper-feed-published:" + client_id
+            if journal.event_by_key(marker) is None:
+                # Prefer the cycle's display context when available. On
+                # restart, the journal row contains the confirmed fill itself.
+                if client_id in pending:
+                    fill = pending[client_id][0]
+                pending[client_id] = (fill, event["timestamp"], marker)
+            else:
+                pending.pop(client_id, None)
+        state["crypto_fill_seq"] = event["seq"]
+
+
 def record_crypto_paper(worker, logger, result):
     """Write crypto paper signal/entry/exit/stop/skip events. Raises on write failure."""
     crypto = result.get("crypto_paper")
-    if not isinstance(crypto, dict):
-        return
+    crypto = crypto if isinstance(crypto, dict) else {}
     state = _feed_state(worker, logger)
     run_key = logger.run_key
     cycle_id = str(result.get("cycle_id") or "unknown")
     at = result.get("completed_at")
+    decisions = crypto.get("decisions") or []
+    _queue_crypto_fills(worker, state, decisions, at)
+    pending_fills = state["crypto_fills"]
+    for order_id, (decision, fill_at, marker) in list(pending_fills.items()):
+        _record_crypto_fill(logger, order_id, decision, fill_at)
+        if marker is not None:
+            worker.journal.append("crypto-paper", "crypto_paper_feed_published",
+                                  {"client_order_id": order_id}, key=marker)
+        del pending_fills[order_id]
+        state["skip"].pop(decision.get("pair"), None)
+        state["crypto_refusals"].pop(decision.get("pair"), None)
     skipped = crypto.get("skipped")
     if skipped:
         if state["skip"].get("*") != skipped:
@@ -84,39 +163,28 @@ def record_crypto_paper(worker, logger, result):
             state["skip"]["*"] = skipped
         return
     state["skip"].pop("*", None)
-    for index, decision in enumerate(crypto.get("decisions") or []):
-        if not isinstance(decision, dict):
+    for decision in decisions:
+        if not isinstance(decision, dict) or decision.get("action") in {"buy", "sell"}:
             continue
         pair = decision.get("pair")
-        action = decision.get("action")
         reason = str(decision.get("reason") or "unknown")
-        base = {"symbol": pair, "asset_class": "crypto", "rule": decision.get("rule"),
-                "reason": reason, **_window_payload(decision)}
-        if isinstance(decision.get("detail"), str) and decision["detail"]:
-            base["detail"] = decision["detail"][:80]
-        if action in {"buy", "sell"}:
-            order_id = str(decision.get("client_order_id") or (cycle_id + ":" + str(index)))
-            signal = dict(base, side=action, pattern=reason, price=decision.get("price"))
-            logger.log_trade_event("signal", payload=signal,
-                                   event_key="signal:" + run_key + ":" + order_id, occurred_at=at)
-            kind = "entry" if action == "buy" else ("stop" if reason == "stop_hit" else "exit")
-            trade = dict(base, side=action, pattern=reason)
-            for key in ("qty", "price", "stop_price", "entry_price", "pnl", "client_order_id"):
-                if decision.get(key) is not None:
-                    trade[key] = decision.get(key)
-            logger.log_trade_event(kind, payload=trade,
-                                   event_key=kind + ":" + run_key + ":" + order_id, occurred_at=at)
-            state["skip"].pop(pair, None)
-        elif decision.get("intent") in {"buy", "sell"}:
-            # The rule fired but the paper order was refused before or at submit.
+        base = _crypto_event_payload(decision)
+        if decision.get("intent") in {"buy", "sell"} and reason != "crypto_order_pending":
             pattern = str(decision.get("signal_reason") or "unknown")
+            broker_error = decision.get("broker_error")
+            if isinstance(broker_error, dict):
+                base["broker_error"] = {key: broker_error[key]
+                                        for key in ("http_status", "broker_code", "message") if key in broker_error}
+            signature = (reason, decision["intent"], pattern, base.get("broker_error"))
+            if state["crypto_refusals"].get(pair) == signature:
+                continue
             key = run_key + ":" + str(pair) + ":" + cycle_id
             logger.log_trade_event("signal", payload=dict(base, side=decision["intent"], pattern=pattern),
                                    event_key="signal:" + key, occurred_at=at)
             logger.log_trade_event("skip", payload=dict(base, side=decision["intent"], pattern=pattern,
-                                                        order_refused=True),
+                                                        order_refused=reason not in CRYPTO_RECONCILIATION_REASONS),
                                    event_key="skip:" + key, occurred_at=at)
-            state["skip"][pair] = reason
+            state["crypto_refusals"][pair] = signature
         else:
             if state["skip"].get(pair) == reason:
                 continue
@@ -125,14 +193,77 @@ def record_crypto_paper(worker, logger, result):
             state["skip"][pair] = reason
 
 
+def _crypto_event_payload(decision):
+    payload = {"symbol": decision.get("pair"), "asset_class": "crypto", "rule": decision.get("rule"),
+               "reason": str(decision.get("reason") or "unknown"), **_window_payload(decision)}
+    if isinstance(decision.get("detail"), str) and decision["detail"]:
+        payload["detail"] = decision["detail"][:80]
+    return payload
+
+
+def _record_crypto_fill(logger, order_id, decision, at):
+    action = decision["action"]
+    trade = _crypto_event_payload(decision)
+    trade.update(side=action, pattern=trade["reason"])
+    for key in ("qty", "price", "stop_price", "entry_price", "pnl", "client_order_id"):
+        if decision.get(key) is not None:
+            trade[key] = decision[key]
+    key = "crypto:" + order_id
+    logger.log_trade_event("signal", payload=trade, event_key="signal:" + key, occurred_at=at)
+    kind = "entry" if action == "buy" else "exit"
+    logger.log_trade_event(kind, payload=trade, event_key=kind + ":" + key, occurred_at=at)
+    if action == "sell" and trade["reason"] == "stop_hit":
+        logger.log_trade_event("stop", payload=trade, event_key="stop:" + key, occurred_at=at)
+    logger.log_paper_order(client_order_id=order_id, side=action, symbol=decision.get("pair"),
+                           qty=decision["qty"], status=decision["order_status"],
+                           event_key="paper-order:crypto:" + order_id, occurred_at=at)
+
+
+def record_day_trade_exits(worker, logger, result):
+    day_trade = result.get("day_trade") or {}
+    state = _feed_state(worker, logger)
+    at = result.get("completed_at")
+    actions = (action for action in day_trade.get("actions", ())
+               if action.get("kind") == "day_trade_exit" and action.get("submitted"))
+    for action in actions:
+        client_id = action.get("client_order_id")
+        if client_id and client_id not in state["day_trade_orders"]:
+            logger.log_paper_order(client_order_id=client_id, side="sell", symbol=action["symbol"],
+                                   qty=action["qty"], status="submitted",
+                                   event_key="paper-order:day-trade:" + client_id, occurred_at=at)
+            state["day_trade_orders"].add(client_id)
+    for fill in day_trade.get("exit_fills", ()):
+        client_id = fill["client_order_id"]
+        occurred_at = fill.get("filled_at") or at
+        if client_id not in state["day_trade_exits"]:
+            logger.log_trade_event(
+                "exit", payload=dict(fill, side="sell", asset_class="stock",
+                                     strategy_version=day_trade.get("profile")),
+                event_key="exit:day-trade:" + client_id, occurred_at=occurred_at)
+            state["day_trade_exits"].add(client_id)
+        if client_id not in state["day_trade_orders"]:
+            # If no acknowledgement was logged, the confirmed fill also proves submission.
+            logger.log_paper_order(client_order_id=client_id, side="sell", symbol=fill["symbol"],
+                                   qty=fill["qty"], status=fill["status"],
+                                   event_key="paper-order:day-trade:" + client_id, occurred_at=occurred_at)
+            state["day_trade_orders"].add(client_id)
+
+
 def record_cycle(worker, result):
     logger = getattr(worker, "paper_run_logger", None)
-    if logger is None or not getattr(logger, "enabled", False) or not getattr(logger, "run_id", None):
+    if logger is None or not getattr(logger, "enabled", False):
+        return
+    retry_at = getattr(worker, "_paper_run_retry_at", None)
+    if retry_at is not None and monotonic() >= retry_at and (
+            not logger.run_id or worker._paper_run_recovery_pending):
+        start_session(worker, retry=True)
+    if not getattr(logger, "run_id", None):
         return
     try:
         # Trade events first: they matter most. Any write failure stops the rest
         # of this cycle's writes so a slow Supabase cannot stall the loop further.
         record_crypto_paper(worker, logger, result)
+        record_day_trade_exits(worker, logger, result)
     except Exception as exc:
         LOG.warning("paper run trade-event logging failed: %s", type(exc).__name__)
         return

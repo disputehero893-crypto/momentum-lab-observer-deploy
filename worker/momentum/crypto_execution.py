@@ -19,8 +19,10 @@ import re
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
 
 from .config import PAPER_API_HOST
+from .journal import IdempotencyConflict
 from .paper_risk import (
     CRYPTO_PAPER_FEED, CRYPTO_PAPER_PAIRS, PaperIntent, RiskLimits, RiskState,
     check_paper_intent,
@@ -35,14 +37,18 @@ CLIENT_ID = re.compile(r"^mlab_[A-Za-z0-9]{8,40}$")
 _PUBLIC_ORDER_KEYS = (
     "id", "client_order_id", "symbol", "qty", "side", "type",
     "time_in_force", "limit_price", "status", "asset_class",
+    "filled_qty", "filled_avg_price",
 )
+_LOOKUP_PATH = ORDER_PATH + ":by_client_order_id?client_order_id="
 
 
 class CryptoPaperError(RuntimeError):
     """Fixed message only. Never a broker body, header, or credential."""
 
-    def __init__(self, message="crypto_paper_order_refused"):
+    def __init__(self, message="crypto_paper_order_refused", *, detail=None, outcome=None):
         super().__init__(message)
+        self.detail = detail
+        self.outcome = outcome
 
 
 class CryptoPaperHostError(CryptoPaperError):
@@ -138,6 +144,37 @@ def _public_order(order):
     return {key: order[key] for key in _PUBLIC_ORDER_KEYS if key in order}
 
 
+def _broker_error_detail(exc):
+    """Expose an HTTP status/code and known messages without echoing provider text."""
+    try:
+        with exc:
+            body = json.loads(exc.read(8192))
+    except (AttributeError, OSError, ValueError, TypeError):
+        body = None
+    body = body if isinstance(body, dict) else {}
+    raw = body.get("message")
+    raw = raw.casefold() if isinstance(raw, str) else ""
+    message = "Alpaca returned an HTTP error"
+    for prefix, safe in (
+        ("client_order_id must be unique", "client_order_id must be unique"),
+        ("insufficient balance", "insufficient balance"),
+        ("insufficient qty available", "insufficient qty available"),
+        ("insufficient buying power", "insufficient buying power"),
+        ("qty must be", "invalid order quantity"),
+        ("order quantity", "invalid order quantity"),
+        ("invalid time_in_force", "invalid time_in_force"),
+        ("rate limit", "rate limit exceeded"),
+    ):
+        if raw.startswith(prefix):
+            message = safe
+            break
+    code = body.get("code")
+    detail = {"http_status": exc.code, "message": message}
+    if type(code) is int and re.fullmatch(str(exc.code) + r"[0-9]{5}", str(code)):
+        detail["broker_code"] = code
+    return detail
+
+
 def _journal_halted(journal):
     if journal is None:
         return False
@@ -189,23 +226,54 @@ class CryptoPaperClient:
         }
 
     def _http(self, method, url, headers, payload):
-        assert_paper_crypto_order_url(url)
-        if method != "POST":
+        if method == "POST":
+            assert_paper_crypto_order_url(url)
+        elif method == "GET":
+            origin = paper_order_url().removesuffix(ORDER_PATH) + _LOOKUP_PATH
+            if not url.startswith(origin) or not CLIENT_ID.fullmatch(url[len(origin):]):
+                raise CryptoPaperHostError("crypto_order_host_refused")
+        else:
             raise CryptoPaperError("crypto_order_method_refused")
         body = json.dumps(payload).encode() if payload is not None else None
         request = Request(url, data=body, headers=headers, method=method)
+        with self._opener.open(request, timeout=12) as response:
+            raw = response.read(1_000_001)
+            if len(raw) > 1_000_000:
+                raise ValueError("crypto_order_response_too_large")
+            return json.loads(raw) if raw else None
+
+    def _request(self, method, url, payload=None):
+        headers = self._headers()
+        failure = "crypto_order_submission_failed" if method == "POST" else "crypto_order_lookup_failed"
         try:
-            with self._opener.open(request, timeout=12) as response:
-                raw = response.read(1_000_001)
-                if len(raw) > 1_000_000:
-                    raise CryptoPaperError("crypto_order_response_too_large")
-                return json.loads(raw) if raw else None
+            response = self._transport(method, url, headers, payload)
+        except HTTPError as exc:
+            detail = _broker_error_detail(exc)
+            if method == "GET" and exc.code == 404:
+                return None
+            rejected = (method == "POST" and detail["message"] != "client_order_id must be unique" and (
+                exc.code in {401, 403, 429} or
+                (exc.code in {400, 422} and detail["message"] != "Alpaca returned an HTTP error")
+            ))
+            raise CryptoPaperError(
+                failure, detail=detail, outcome="rejected" if rejected else "uncertain"
+            ) from None
         except CryptoPaperError:
             raise
-        except HTTPError:
-            raise CryptoPaperError("crypto_order_submission_failed") from None
-        except (URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeError):
-            raise CryptoPaperError("crypto_order_submission_failed") from None
+        except (URLError, TimeoutError, OSError, ValueError, TypeError, RuntimeError) as exc:
+            detail = {"error_class": type(exc).__name__}
+            raise CryptoPaperError(failure, detail=detail, outcome="uncertain") from None
+        if not isinstance(response, dict):
+            raise CryptoPaperError(failure, outcome="uncertain")
+        return _public_order(response)
+
+    def lookup_order(self, client_id):
+        """Read one order for reconciliation through the exact paper endpoint."""
+        self._execution_ready()
+        if not isinstance(client_id, str) or not CLIENT_ID.fullmatch(client_id):
+            raise CryptoPaperError("invalid_client_order_id")
+        origin = paper_order_url().removesuffix(ORDER_PATH)
+        return self._request("GET", origin + _LOOKUP_PATH + client_id)
 
     def _observed_at(self):
         now = self.clock()
@@ -306,7 +374,7 @@ class CryptoPaperClient:
             raise CryptoPaperError("paper_risk_rejected:" + reason)
 
     def submit_order(self, order=None, *, risk_state, limits=None, journal=None,
-                     run_id="crypto-paper", risk_manager=None, protective=False):
+                     run_id="crypto-paper", risk_manager=None, protective=False, context=None):
         """Place one paper crypto order. The URL is not caller-selectable.
 
         `protective=True` is a sell of a position this loop already holds. It
@@ -315,11 +383,11 @@ class CryptoPaperClient:
         """
         return self.submit_to(
             paper_order_url(), order, risk_state=risk_state, limits=limits, journal=journal,
-            run_id=run_id, risk_manager=risk_manager, protective=protective,
+            run_id=run_id, risk_manager=risk_manager, protective=protective, context=context,
         )
 
     def submit_to(self, url, order=None, *, risk_state, limits=None, journal=None,
-                  run_id="crypto-paper", risk_manager=None, protective=False):
+                  run_id="crypto-paper", risk_manager=None, protective=False, context=None):
         """Same as submit_order, but a non-paper URL is refused before any other work."""
         assert_paper_crypto_order_url(url)
         if url != paper_order_url():
@@ -333,12 +401,20 @@ class CryptoPaperClient:
         else:
             self._enforce(payload, price, qty, stop_price, risk_state, limits, risk_manager, journal)
         if journal is not None:
-            key = "crypto-paper-request:" + payload["client_order_id"]
+            client_id = payload["client_order_id"]
+            key = "crypto-paper-request:" + client_id
             if journal.event_by_key(key):
-                raise CryptoPaperError("crypto_order_already_requested")
-            journal.append(run_id, "crypto_paper_order_requested", {
-                "request": payload, "observed_at": self._observed_at(),
-            }, key=key)
+                if journal.event_by_key("crypto-paper-ack:" + client_id):
+                    raise CryptoPaperError("crypto_order_already_requested")
+                raise CryptoPaperError("crypto_order_reconciliation_required", outcome="uncertain")
+            try:
+                journal.append(run_id, "crypto_paper_order_requested", {
+                    "request": payload, "observed_at": self._observed_at(),
+                    "claim": uuid4().hex,
+                    "context": context or {},
+                }, key=key)
+            except IdempotencyConflict:
+                raise CryptoPaperError("crypto_order_reconciliation_required", outcome="uncertain") from None
         try:
             self._pre_kill(risk_state, risk_manager, journal)
         except CryptoPaperError:
@@ -348,12 +424,16 @@ class CryptoPaperClient:
                 }, key="crypto-paper-not-sent:" + payload["client_order_id"])
             raise
         try:
-            response = self._transport("POST", url, self._headers(), payload)
-        except CryptoPaperError:
+            public = self._request("POST", url, payload)
+        except CryptoPaperError as exc:
+            if journal is not None:
+                status = "rejected" if exc.outcome == "rejected" else "uncertain"
+                journal.append(run_id, "crypto_paper_order_" + status, {
+                    "client_order_id": payload["client_order_id"], "error": exc.detail,
+                }, key="crypto-paper-" + status + ":" + payload["client_order_id"])
+            if exc.outcome is None:
+                exc.outcome = "uncertain"
             raise
-        except Exception:
-            raise CryptoPaperError("crypto_order_submission_failed") from None
-        public = _public_order(response)
         if journal is not None:
             journal.append(run_id, "crypto_paper_order_acknowledged", {
                 "client_order_id": payload["client_order_id"], "order": public,

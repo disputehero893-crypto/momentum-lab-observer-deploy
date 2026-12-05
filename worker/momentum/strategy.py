@@ -16,7 +16,7 @@ from typing import Any, Mapping
 
 from .models import (Bar, Decision, InputError, NY, Quote, config_fingerprint,
                      integer_value, plain, positive_decimal, session_date, timestamp)
-from .presets import (LIQUID_IEX_UNIVERSE, PRESET_LIQUID_IEX, PRESET_LIQUID_IEX_V1,
+from .presets import (LIQUID_IEX_UNIVERSE, LIQUID_IEX_V2_DEFAULTS, PRESET_LIQUID_IEX, PRESET_LIQUID_IEX_V1,
                       PRESET_LIQUID_IEX_V2, PRESET_SMALL_CAP_CATALYST,
                       PROFILE_LIQUID_IEX, SYNTHETIC_FEEDS, PresetSpec, get_preset)
 
@@ -53,8 +53,8 @@ class StrategyConfig:
     max_entry_chase: Decimal = Decimal("0.03")
     target_r: Decimal = Decimal("2")
     max_quote_age_seconds: Decimal = Decimal("2")
-    max_spread: Decimal = Decimal("0.08")
-    max_spread_bps: Decimal = Decimal("40")
+    max_spread: Decimal = LIQUID_IEX_V2_DEFAULTS["max_spread"]
+    max_spread_bps: Decimal = LIQUID_IEX_V2_DEFAULTS["max_spread_bps"]
     max_float_age_days: int = 7
     max_catalyst_age_hours: int = 24
     max_hold_seconds: int = 600
