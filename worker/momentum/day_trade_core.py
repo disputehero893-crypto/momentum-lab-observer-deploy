@@ -148,11 +148,10 @@ class SessionClock:
 
     def in_regular_session(self, ts: datetime) -> bool:
         lt = local(ts)
-        return lt.date() == self.session_date and REGULAR_OPEN <= lt.time() < self.close
+        return lt.date() == self.session_date and lt.weekday() < 5 and REGULAR_OPEN <= lt.time() < self.close
 
     def entries_allowed(self, ts: datetime) -> bool:
-        lt = local(ts)
-        return lt.date() == self.session_date and REGULAR_OPEN <= lt.time() < self.entry_cutoff
+        return self.in_regular_session(ts) and local(ts).time() < self.entry_cutoff
 
     def must_flatten(self, ts: datetime) -> bool:
         lt = local(ts)

@@ -1,15 +1,67 @@
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 import tempfile
 import unittest
 
 from momentum.journal import Journal
+from momentum.models import NY
 from momentum.risk import RiskManager
 from momentum.session import PaperSession
 from worker_fakes import armed_config, FakeVenue
 
 
 class SessionTests(unittest.TestCase):
+    def test_complete_ten_second_ledger_is_accepted_but_stale_or_other_session_is_not(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = armed_config(directory)
+            venue = FakeVenue(cfg)
+            with PaperSession(cfg, venue.client, clock=lambda: venue.now) as session:
+                ledger = venue.ledger()
+                for changes in (
+                    {"as_of": (venue.now - timedelta(seconds=16)).isoformat()},
+                    {"session_date": "2026-10-15"},
+                    {"as_of": (venue.now + timedelta(microseconds=1)).isoformat()},
+                    {"fees": "-1"},
+                    {"complete": False},
+                ):
+                    with self.subTest(changes=changes):
+                        result = session.cycle(snapshots=[venue.snapshot()], execute=True,
+                                               session_ledger={**ledger, **changes})
+                        self.assertIn("complete_current_session_pnl_and_fee_ledger_missing", result["errors"])
+                        self.assertFalse(any(c["method"] == "POST" for c in venue.calls))
+                result = session.cycle(snapshots=[venue.snapshot()], execute=True,
+                                       session_ledger={**ledger, "as_of": (venue.now - timedelta(seconds=10)).isoformat()})
+                self.assertTrue(result["actions"][0]["submitted"], result)
+
+    def test_large_cap_buy_stops_at_normal_and_early_close_cutoffs(self):
+        for cutoff, market_close in ((time(15, 30), time(16)), (time(15, 30), time(20)),
+                                      (time(12, 30), time(13))):
+            with self.subTest(market_close=market_close), tempfile.TemporaryDirectory() as directory:
+                cfg = armed_config(directory)
+                venue = FakeVenue(cfg)
+                venue.now = datetime.combine(venue.now.date(), cutoff, NY)
+                with PaperSession(cfg, venue.client, clock=lambda: venue.now) as session:
+                    result = session.cycle(snapshots=[venue.snapshot()], session_ledger=venue.ledger(),
+                                           execute=True, market_close=market_close)
+                self.assertFalse(result["entries_enabled"])
+                self.assertFalse(any(c["method"] == "POST" for c in venue.calls))
+
+    def test_large_cap_early_close_uses_session_end_to_flatten(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = armed_config(directory)
+            venue = FakeVenue(cfg)
+            with PaperSession(cfg, venue.client, clock=lambda: venue.now) as session:
+                session.cycle(snapshots=[venue.snapshot()], session_ledger=venue.ledger(),
+                              execute=True, market_close=time(13))
+                order_id, = venue.orders
+                venue.fill(order_id, int(venue.orders[order_id]["qty"]), "9.82")
+                venue.now = datetime.combine(venue.now.date(), time(12, 50), NY)
+                result = session.cycle(snapshots=[venue.snapshot()], session_ledger=venue.ledger(),
+                                       execute=True, market_close=time(13))
+                exit_order, = [action for action in result["actions"] if action["kind"] == "paper_exit_intent"]
+                self.assertTrue(exit_order["submitted"])
+                self.assertEqual(exit_order["intent"]["reason"], "session_end")
+
     def test_partial_fill_cancel_race_exit_and_confirmed_flatness(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg = armed_config(directory)

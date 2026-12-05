@@ -208,7 +208,7 @@ class LedgerCoverageTests(unittest.TestCase):
         with self.assertRaises(LedgerError):
             self.ledger.snapshot(session_date=L_DAY, now=L_NOW, cost_policy="assume_zero")
         with self.assertRaises(LedgerError):
-            self.ledger.snapshot(session_date=L_DAY, now=L_NOW, max_age_seconds=6)
+            self.ledger.snapshot(session_date=L_DAY, now=L_NOW, max_age_seconds=16)
         with self.assertRaises(LedgerError):
             self.ledger.snapshot(session_date=L_DAY, now=datetime(2026, 10, 16, 13, 35, 5))
         with self.assertRaises(LedgerError):

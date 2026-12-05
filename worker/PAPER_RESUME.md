@@ -20,7 +20,11 @@ alter table public.paper_commands add constraint paper_commands_kind_check
   check (kind = any (array['halt_new_entries'::text, 'resume_entries'::text]));
 ```
 
-Queue a resume:
+To clear a historical `cloud_command_dispatch_failed` latch after the worker
+fix is deployed, confirm the halt queue is reachable, the broker account and
+open orders match the intended paper account, no operator halt remains queued,
+and `flatten_requested` is false. Queue a fresh resume as the authorized
+server-side writer using the existing worker owner's UUID:
 
 ```sql
 insert into public.paper_commands (id, owner_id, kind, nonce, status)
@@ -29,8 +33,9 @@ values (gen_random_uuid(), '<owner uuid>', 'resume_entries', gen_random_uuid(), 
 
 ## When the worker resumes
 
-During a `serve-observe` cycle, after the paper account, positions and open orders
-were read successfully in that same cycle, the worker clears the latch only if all hold:
+During a `serve-paper` or `serve-observe` cycle, the worker clears a latch only
+after both halt polls and the paper account, positions and open orders reads
+succeeded in that same cycle and all of these checks hold:
 
 - mode is `paper`, and the trading hosts are `paper-api.alpaca.markets` (never live);
 - `PAPER_REVIEWED_CONFIG_HASH` matches `Config.review_hash()` and `paper_blockers()` is empty;
@@ -40,7 +45,15 @@ were read successfully in that same cycle, the worker clears the latch only if a
 - the latch is readable and is not an emergency flatten request.
 
 Otherwise the row is marked `failed` with one refusal code in `error`, and the latch
-stays. Any channel or validation error leaves the latch unchanged.
+stays. Any channel or validation error leaves the latch unchanged. An unreadable
+halt queue blocks further execution in the affected cycle and is retried on the
+next cycle. A validated halt is durably latched even if its cloud acknowledgment
+fails.
+
+Confirm the fresh resume is acknowledged, `/health` shows the latch cleared,
+and the SQLite control journal has the `kill_switch_changed` event keyed by
+`kill:resume:<command id>`. Investigate a refused request through its error
+code. Emergency flatten requests require separate operator review.
 
 ## What is reported (no secrets)
 

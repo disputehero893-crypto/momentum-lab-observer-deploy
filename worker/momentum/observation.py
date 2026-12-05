@@ -24,11 +24,11 @@ from .activities import fetch_activities, timestamp_parts
 from .alpaca import BrokerError, PaperClient, PaperDisabled, parse_time
 from .data import SnapshotBuilder
 from .journal import Journal, canonical_json
-from .ledger import AccountingLedger
+from .ledger import AccountingLedger, PAPER_SESSION_LEDGER_MAX_AGE_SECONDS, paper_session_ledger_valid
 from .market_observation import (MarketWatchCollector, market_data_evidence,
                                  market_watch_from_snapshots, sanitize_market_watch)
 from .models import NY
-from .publisher import Publisher
+from .publisher import Publisher, dispatch_error_detail
 from .resume import config_report, control_report, resume_refusal
 from .price_history import PriceHistoryCollector, price_history_summary, sanitize_price_history
 from .crypto_observation import (CryptoQuoteReader, CryptoWatchCollector,
@@ -60,6 +60,7 @@ def journal_observation_record(result):
         "execution_enabled": bool(result.get("execution_enabled")),
         "orders_submitted": int(result.get("orders_submitted") or 0),
         "error_code": result.get("error_code"),
+        "command_dispatch_error": result.get("command_dispatch_error"),
         "halted": result.get("halted"),
         "blockers": result.get("blockers"),
         "broker_verified": broker.get("verified"),
@@ -495,7 +496,8 @@ class ObservationWorker:
         ledger = AccountingLedger(self.config.db_path, account_id=account_id)
         receipt = ledger.ingest_batch(imported.records, batch_id=cycle_id, coverage=coverage)
         snapshot = ledger.snapshot(session_date=self.clock().astimezone(NY).date().isoformat(),
-            now=self.clock(), cost_policy=self.config.accounting_cost_policy).to_dict()
+            now=self.clock(), cost_policy=self.config.accounting_cost_policy,
+            max_age_seconds=PAPER_SESSION_LEDGER_MAX_AGE_SECONDS if self.stock_execution else 5).to_dict()
         return snapshot, {"record_count": len(imported.records), "receipt": receipt,
                           "activity_pages_exhausted": imported.coverage.get("activity_pages_exhausted") is True}
 
@@ -516,23 +518,27 @@ class ObservationWorker:
                 snapshots = []
         if watch is None:
             watch = self.market_collector.collect()
+        if not isinstance(watch, dict) or not isinstance(watch.get("rows"), list):
+            watch = market_watch_from_snapshots([], allowed_symbols=self.config.watchlist,
+                feed=self.config.data_feed, now=self.clock(), max_age_seconds=self.config.quote_max_age_seconds)
         market_open = self._regular_session_open(watch)
+        if self._strategy_builder is not None:
+            self._strategy_builder.last_prepare_error = None
         if self._strategy_builder is not None and self.config.watchlist and not market_open:
-            # serve-paper outside the regular session (or calendar unknown):
-            # no strategy reads, same empty snapshots as before.
-            blockers.append("strategy_idle_regular_session_closed")
+            market_session = watch.get("session")
+            if isinstance(market_session, dict) and market_session.get("status") == "closed":
+                blockers.append("strategy_idle_regular_session_closed")
+            else:
+                blockers.append("strategy_calendar_unavailable")
         elif self._strategy_builder is not None and self.config.watchlist:
             # serve-paper: warm this minute's bars now; the session reads the
             # fresh quotes itself after reconciliation (snapshots=None).
+            snapshots = None
             try:
                 self.builder.prepare()
-                snapshots = None
             except Exception as exc:
-                snapshots = []
                 self._strategy_builder.last_prepare_error = type(exc).__name__
-                blockers.append("strategy_inputs_unavailable")
-        if snapshots is not None and not snapshots and "strategy_idle_regular_session_closed" not in blockers \
-                and "strategy_inputs_unavailable" not in blockers:
+        if snapshots is not None and not snapshots and not blockers:
             blockers.append("strategy_inputs_unavailable")
         if not self.config.watchlist:
             blockers.append("watchlist_missing")
@@ -636,6 +642,7 @@ class ObservationWorker:
                 "blockers": [] if self.stock_execution else ["observation_runtime_cannot_execute_orders"],
                 "acknowledged_commands": [], "error_code": None}
             stage = "command_dispatch"
+            command_poll = "before_evaluation"
             try:
                 result["acknowledged_commands"].extend(self._commands())
                 stage = "paper_account_check"
@@ -684,8 +691,11 @@ class ObservationWorker:
                 # the shared paper gates are open.
                 execute = False
                 session_ledger = ledger
+                def ledger_ready(candidate):
+                    return paper_session_ledger_valid(candidate, self.clock(), account_id=account_id)
+
                 if self.stock_execution:
-                    from .paper_runtime import evaluate_paper_gates, ledger_ready, production_session_ledger
+                    from .paper_runtime import evaluate_paper_gates, production_session_ledger
                     reason, active = evaluate_paper_gates(
                         self.config, self.provider, self.journal,
                         broker_url=self.broker_url, broker_url_error=self.broker_url_error)
@@ -706,7 +716,13 @@ class ObservationWorker:
                     self.paper_execution_active = bool(active and execute)
                 if self._strategy_builder is not None:
                     self._strategy_builder.last_error = None
-                session = self.session.cycle(snapshots=snapshots, session_ledger=session_ledger, execute=execute)
+                market_skip_reason = next((code for code in blockers if code in
+                    {"strategy_idle_regular_session_closed", "strategy_calendar_unavailable"}), None)
+                market_session = watch.get("session")
+                close_at = market_session.get("close_at") if isinstance(market_session, dict) else None
+                market_close = parse_time(close_at).astimezone(NY).time() if close_at else None
+                session = self.session.cycle(snapshots=snapshots, session_ledger=session_ledger, execute=execute,
+                                             market_skip_reason=market_skip_reason, market_close=market_close)
                 result["session"] = session
                 if self._strategy_builder is not None and self._strategy_builder.last_error:
                     result["blockers"].append("strategy_snapshot_build_failed")
@@ -743,23 +759,25 @@ class ObservationWorker:
                 elif session.get("broker_account_verified") is False:
                     result["broker"] = {"verified": False, "checked_at": None}
                 stage = "command_dispatch"
+                command_poll = "after_evaluation"
                 halts_before = len(result["acknowledged_commands"])
                 result["acknowledged_commands"].extend(self._commands())
                 result["resume_requests"] = self._resumes(
                     broker_verified=result["broker"]["verified"] is True,
                     halt_seen=len(result["acknowledged_commands"]) > 0 or halts_before > 0)
-            except (RuntimeError, ValueError, TypeError, KeyError, OSError, ArithmeticError):
+            except (RuntimeError, ValueError, TypeError, KeyError, OSError, ArithmeticError) as exc:
                 result["error_code"] = stage + "_failed"
                 result["blockers"].append(result["error_code"])
                 if self.stock_execution:
                     self.paper_execution_active = False
                     self.execution_reason = result["error_code"]
+                    result["execution_enabled"] = False
                     result["execution_reason"] = self.execution_reason
                     result["paper_execution_active"] = False
                 if stage == "paper_account_check":
                     result["broker"] = {"verified": False, "checked_at": None}
                 if stage == "command_dispatch":
-                    self.journal.set_kill_switch(True, "cloud_command_dispatch_failed", request_id="dispatcher:" + cycle_id)
+                    result["command_dispatch_error"] = {"poll": command_poll, **dispatch_error_detail(exc)}
             result["halted"] = bool(self.journal.kill_switch().get("enabled"))
             result["kill_switch"] = control_report(self.journal)
             result["paper_config"] = config_report(self.config)
@@ -779,10 +797,10 @@ class ObservationWorker:
             # One crypto pass per cycle, on this journal. The standalone
             # crypto_paper_loop timer is not started. Stock orders, when
             # serve-paper armed them, already used the same kill latch.
-            crypto_paper = self._maybe_crypto_paper(
-                result.get("crypto_watch") if "crypto_watch" in result else None)
-            if crypto_paper is not None:
-                result["crypto_paper"] = crypto_paper
+            if "command_dispatch_error" not in result:
+                crypto_paper = self._maybe_crypto_paper(result.get("crypto_watch"))
+                if crypto_paper is not None:
+                    result["crypto_paper"] = crypto_paper
             result["blockers"] = sorted(set(result["blockers"]))
             result["acknowledged_commands"] = sorted(set(result["acknowledged_commands"]))
             if self.publisher is not None:
@@ -819,7 +837,8 @@ class ObservationWorker:
                 "paper_observation_cycle", record, key="observe-cycle:" + cycle_id,
                 timestamp=result["completed_at"],
                 signature=canonical_json([record["error_code"], record["blockers"], record["halted"],
-                                          record["broker_verified"], record["data_verified"]]))
+                                          record["broker_verified"], record["data_verified"],
+                                          record["command_dispatch_error"]]))
             if not self.journal._low_disk():
                 self.journal.checkpoint_wal()
             with self._state_lock:

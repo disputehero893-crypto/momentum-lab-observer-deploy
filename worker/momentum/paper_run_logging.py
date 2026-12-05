@@ -309,6 +309,7 @@ class PaperRunLogger:
 
     def request(self, method, table, params=None, payload=None, *, prefer="return=minimal"):
         allowed = {
+            ("GET", "paper_runs"),
             ("POST", "paper_runs"),
             ("PATCH", "paper_runs"),
             ("POST", "paper_events"),
@@ -430,23 +431,26 @@ class PaperRunLogger:
         self._strategy_version = strategy_version
         self._watchlist = symbols
         self._config_hash = config_hash
-        self.append_event(
-            event_key="session-started:" + run_key,
-            kind="session_started",
-            payload={
-                "run_key": run_key,
-                "strategy_version": strategy_version,
-                "watchlist": list(symbols),
-                "config_hash": config_hash,
-                "mode": "paper",
-            },
-            occurred_at=now,
-        )
+        try:
+            self.append_event(
+                event_key="session-started:" + run_key,
+                kind="session_started",
+                payload={"run_key": run_key, "strategy_version": strategy_version,
+                         "watchlist": list(symbols), "config_hash": config_hash, "mode": "paper"},
+                occurred_at=now,
+            )
+        except PaperRunLoggingError:
+            self.run_id = None  # retry the same run key and start event
+            raise
         return run_id
 
     def append_event(self, *, event_key, kind, payload=None, occurred_at=None):
         if self.run_id is None:
             raise PaperRunLoggingError("no_active_run")
+        return self._append_run_event(self.run_id, event_key=event_key, kind=kind,
+                                      payload=payload, occurred_at=occurred_at)
+
+    def _append_run_event(self, run_id, *, event_key, kind, payload=None, occurred_at=None):
         if not isinstance(event_key, str) or not 1 <= len(event_key) <= 200:
             raise ValueError("A bounded event_key is required")
         if kind not in EVENT_KINDS:
@@ -468,7 +472,7 @@ class PaperRunLogger:
         row = {
             "id": event_id,
             "owner_id": self.owner,
-            "run_id": self.run_id,
+            "run_id": run_id,
             "event_key": event_key,
             "occurred_at": _stamp(now),
             "received_at": _stamp(received),
@@ -585,37 +589,70 @@ class PaperRunLogger:
             summary_obj["observation_only"] = True
             summary_obj["execution_enabled"] = False
             summary_obj["live_execution_supported"] = False
+        closed_id = self.run_id
+        self._close_run_row(closed_id, self.run_key, status=status, summary=summary_obj, completed_at=now)
+        self.run_id = None
+        return closed_id
+
+    def close_interrupted_runs(self, previous_instances, *, completed_at):
+        """Close only cloud runs belonging to earlier holders of this journal's lease."""
+        if not previous_instances:
+            return
+        now = _time(completed_at)
+        rows = self.request("GET", "paper_runs", {
+            "owner_id": "eq." + self.owner, "mode": "eq.paper", "completed_at": "is.null",
+            "started_at": "lt." + _stamp(now), "select": RUN_COLUMNS,
+        })
+        if not isinstance(rows, list):
+            raise PaperRunLoggingError("response_invalid")
+        for row in rows:
+            key = row.get("run_key") if isinstance(row, dict) else None
+            if not isinstance(key, str) or not key.startswith("paper-") or key.rsplit(":", 1)[-1] not in previous_instances:
+                continue
+            if (row.get("owner_id") != self.owner or row.get("mode") != "paper"
+                    or row.get("completed_at") is not None or _time(row.get("started_at")) >= now):
+                continue
+            old_summary = row.get("summary")
+            summary = {k: old_summary[k] for k in ("watchlist", "config_hash", "runtime", "instance_id")
+                       if isinstance(old_summary, dict) and k in old_summary}
+            summary.update(status="interrupted", strategy_version=row["strategy_version"],
+                           observation_only=True, execution_enabled=False, live_execution_supported=False)
+            self._close_run_row(_uuid(row.get("id")), key, status="interrupted", summary=summary,
+                                completed_at=now)
+
+    def _close_run_row(self, run_id, run_key, *, status, summary, completed_at):
         try:
-            self.append_event(
-                event_key="session-ended:" + self.run_key + ":" + status,
+            self._append_run_event(
+                run_id, event_key="session-ended:" + run_key + ":" + status,
                 kind="session_ended",
                 payload={"status": status, "mode": "paper"},
-                occurred_at=now,
+                occurred_at=completed_at,
             )
         except PaperRunLoggingError:
             # Still attempt to close the run row even if the end event fails.
             pass
         patch = {
             "owner_id": self.owner,
-            "completed_at": _stamp(now),
-            "summary": summary_obj,
+            "completed_at": _stamp(completed_at),
+            "summary": summary,
             "mode": "paper",
         }
         result = self.request(
             "PATCH",
             "paper_runs",
             {
-                "id": "eq." + self.run_id,
+                "id": "eq." + run_id,
                 "owner_id": "eq." + self.owner,
+                "mode": "eq.paper",
+                "completed_at": "is.null",
                 "select": RUN_COLUMNS,
             },
             patch,
             prefer="return=representation",
         )
-        if not isinstance(result, list) or len(result) != 1:
+        if result == []:  # already closed, including a retry after a lost PATCH response
+            return
+        if not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], dict):
             raise PaperRunLoggingError("response_invalid")
-        if result[0].get("mode") != "paper" or result[0].get("id") != self.run_id:
+        if result[0].get("mode") != "paper" or result[0].get("id") != run_id:
             raise PaperRunLoggingError("response_invalid")
-        closed_id = self.run_id
-        self.run_id = None
-        return closed_id

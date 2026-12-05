@@ -1,6 +1,6 @@
 """small_cap_candle_patterns_iex_v1: free-data small-cap profile (IEX + movers/news + FMP float)."""
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 import unittest
 
@@ -79,7 +79,10 @@ class GateTests(unittest.TestCase):
         self.assertTrue(ok, reasons)
         self.assertGreater(Decimal(info["iex_pace_rvol"]), 4)
         ok, reasons, _ = cv.candidate_gate(row(rvol="0.5"), 8_000_000, None, ten, P)
-        self.assertEqual(reasons, ["iex_pace_rvol_below_3x"])
+        self.assertTrue(ok, reasons)
+        ok, reasons, _ = cv.candidate_gate(row(rvol="0.4"), 8_000_000, None, ten, P)
+        self.assertFalse(ok)
+        self.assertEqual(reasons, ["iex_pace_rvol_below_threshold"])
         ok, reasons, _ = cv.candidate_gate(row(last="25", pct="8"), 30_000_000, None, ten, P)
         self.assertEqual(set(reasons), {"price_outside_2_20", "float_not_under_20m", "not_up_10pct"})
         self.assertEqual(cv.candidate_gate(row(), None, None, ten, P)[1], ["float_unknown"])
@@ -163,17 +166,47 @@ class EngineTests(unittest.TestCase):
         e.refresh_candidates(at(9, 31))
         self.assertFalse(any(x.accepted for x in self.feed(e, seq(FLAG))))
         self.assertFalse(e.scan_log[SYM]["passed"])
-        # Same flag after 11:30 ET: outside the morning entry window.
-        e = engine(providers=providers(rows=[row(rvol="3.0")]))
-        e.refresh_candidates(at(11, 31))
-        late = seq([(5.0, 5.01, 4.99, 5.0, 100)] * 1, start=(9, 30)) + seq(FLAG, start=(11, 30))
-        self.assertIn(("outside_entry_window",), [x.reasons for x in self.feed(e, late)])
         # A bar received late cannot open a trade.
         e = engine()
         e.refresh_candidates(at(9, 31))
         bars = seq(FLAG)
         bars[-1] = replace(bars[-1], received_at=bars[-1].end + timedelta(seconds=30))
         self.assertIn(("stale_bar_blocks_entry",), [x.reasons for x in self.feed(e, bars)])
+
+    def test_later_scan_replaces_morning_candidates(self):
+        inputs = providers(floats={SYM: 8_000_000, "NEXT": 7_000_000})
+        e = engine(providers=inputs)
+        self.assertEqual(set(e.refresh_candidates(at(9, 35))), {SYM})
+        inputs.gainers_scanner.rows = [row(symbol="NEXT", rvol="3.0")]
+        self.assertEqual(set(e.refresh_candidates(at(13, 0))), {"NEXT"})
+        self.assertEqual(set(e.candidates), {"NEXT"})
+
+    def test_afternoon_flag_passes_with_lower_iex_surge_and_same_risk(self):
+        e = engine(providers=providers(rows=[row(rvol="2.0")]))
+        e.refresh_candidates(at(13, 0))
+        bars = seq(FLAG[:-1] + [(*FLAG[-1][:-1], 1550)], start=(13, 0))
+        buys = [decision for decision in self.feed(e, bars) if decision.accepted]
+        self.assertEqual(len(buys), 1)
+        order = buys[0].intent
+        qty = Decimal(order["qty"])
+        price = Decimal(order["entry_limit"])
+        risk_per_share = price - Decimal(order["stop_price"]) + Decimal("0.02")
+        self.assertLessEqual(qty * price, Decimal("1000"))
+        self.assertLessEqual(qty * risk_per_share, Decimal("25"))
+        stricter = engine(params=replace(P, one_minute=cv.cp.ONE_MINUTE),
+                          providers=providers(rows=[row(rvol="2.0")]))
+        stricter.refresh_candidates(at(13, 0))
+        self.assertFalse(any(decision.accepted for decision in self.feed(stricter, bars)))
+
+    def test_entry_cutoff_beats_optional_longer_window(self):
+        for close, start in ((time(16, 0), (15, 23)), (time(13, 0), (12, 23))):
+            with self.subTest(close=close):
+                e = engine(params=replace(P, entry_end="16:00"), providers=providers(rows=[row(rvol="3.0")]))
+                e.start_session(DAY, close)
+                e.refresh_candidates(at(*start))
+                decisions = self.feed(e, seq(FLAG, start=start))
+                self.assertIn(("after_entry_cutoff",), [d.reasons for d in decisions])
+                self.assertFalse(any(d.accepted for d in decisions))
 
     def test_thin_iex_minutes_block_entries(self):
         e = engine()

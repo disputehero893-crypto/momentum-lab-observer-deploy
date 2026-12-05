@@ -1,15 +1,17 @@
 """Unit tests for paper_runs / paper_events logging (mocked Supabase transport)."""
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import Message
 import json
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 import warnings
 
 from momentum.alpaca import NoRedirect
+from momentum.paper_run_hooks import record_cycle, start_session
 from momentum.paper_run_logging import (
     EVENT_KINDS,
     MAX_RESPONSE_BYTES,
@@ -199,6 +201,71 @@ class PaperRunLoggingTests(unittest.TestCase):
         self.assertEqual(body["summary"]["status"], "halted")
         self.assertIs(body["summary"]["execution_enabled"], False)
         self.assertIsNotNone(body["completed_at"])
+
+    def test_restart_closes_runs_from_this_journal_before_opening_new_run(self):
+        rows = {}
+        calls = []
+
+        def transport(method, url, headers, payload):
+            target = urlsplit(url)
+            query = parse_qs(target.query)
+            calls.append((method, target.path.rsplit("/", 1)[-1], query, deepcopy(payload)))
+            if target.path.endswith("/paper_events"):
+                return [payload]
+            if method == "POST":
+                rows[payload["id"]] = dict(payload)
+                return [rows[payload["id"]]]
+            if method == "GET":
+                return [row for row in rows.values() if row["completed_at"] is None]
+            run_id = query["id"][0].removeprefix("eq.")
+            rows[run_id].update(payload)
+            return [rows[run_id]]
+
+        logger = self.logger(transport)
+        yesterday = NOW - timedelta(days=1)
+        previous_id = logger.start_run(run_key="paper-2026-10-27:previous", strategy_version="v1", started_at=yesterday)
+        other_id = logger.start_run(run_key="paper-2026-10-27:other", strategy_version="v1", started_at=yesterday)
+        journal = SimpleNamespace(events=lambda *a, **kw: [
+            {"payload": {"instance_id": instance}} for instance in ("previous", "current")])
+        worker = SimpleNamespace(config=SimpleNamespace(watchlist=("AAPL",)), clock=lambda: NOW,
+                                 instance_id="current", journal=journal, paper_run_logger=self.logger(transport))
+        current_id = start_session(worker)
+        self.assertEqual(rows[previous_id]["summary"]["status"], "interrupted")
+        self.assertEqual(rows[previous_id]["completed_at"], "2026-10-28T15:00:00.000000Z")
+        self.assertIsNone(rows[other_id]["completed_at"])
+        self.assertEqual(rows[current_id]["mode"], "paper")
+        ended = next(call[3] for call in calls if call[3] and call[3].get("kind") == "session_ended")
+        self.assertEqual(ended["run_id"], previous_id)
+        patch_query = next(call[2] for call in calls if call[0] == "PATCH")
+        self.assertEqual(patch_query["completed_at"], ["is.null"])
+        self.assertEqual(patch_query["mode"], ["eq.paper"])
+
+    def test_start_event_failure_retries_original_run_key(self):
+        inserted = []
+        started = []
+
+        def transport(method, url, headers, payload):
+            if urlsplit(url).path.endswith("/paper_runs"):
+                inserted.append(payload["run_key"])
+                return [payload] if len(inserted) == 1 else []
+            if payload["kind"] == "session_started":
+                started.append(payload["event_key"])
+                if len(started) == 1:
+                    raise PaperRunLoggingError("unavailable")
+            return [payload]
+
+        logger = self.logger(transport)
+        worker = SimpleNamespace(config=SimpleNamespace(watchlist=("AAPL",)),
+                                 clock=lambda: NOW + timedelta(days=len(inserted)),
+                                 instance_id="current", paper_run_logger=logger)
+        with patch("momentum.paper_run_hooks.monotonic", side_effect=[0, 61, 61]):
+            with self.assertLogs("momentum.paper_run_hooks", "WARNING"):
+                self.assertIsNone(start_session(worker))
+            self.assertIsNone(logger.run_id)
+            record_cycle(worker, {"cycle_id": "retry"})
+        self.assertIsNotNone(logger.run_id)
+        self.assertEqual(inserted, ["paper-2026-10-28:current"] * 2)
+        self.assertEqual(started, ["session-started:paper-2026-10-28:current"] * 2)
 
     def test_rejects_non_paper_payload_mode_and_disallowed_tables(self):
         calls = []

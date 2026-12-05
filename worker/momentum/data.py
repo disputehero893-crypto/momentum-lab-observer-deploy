@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
+from statistics import median
 from zoneinfo import ZoneInfo
 
 from .alpaca import parse_time, BrokerError
@@ -130,17 +131,11 @@ class SnapshotBuilder:
         # Historical calls occur before fresh quotes. A slow history request cannot make a quote appear fresh.
         for symbol in self.config.watchlist:
             self._history(symbol, at, completed_until, first_utc)
-        raw_snapshots = self.client.snapshots(self.config.watchlist)
-        received = self.clock()
-        stamp = received.isoformat().replace("+00:00", "Z")
         result = []
         for symbol in self.config.watchlist:
-            raw = raw_snapshots.get(symbol, {})
-            q = raw.get("latestQuote") or {}
-            trade = raw.get("latestTrade") or {}
-            previous = raw.get("prevDailyBar") or {}
             history, history_received = self._history_cache[(symbol, self.config.data_feed, completed_until.isoformat())]
             by_session = {}
+            volumes_at_clock = {}
             today = at.astimezone(NY).date().isoformat()
             cutoff_clock = completed_until.astimezone(NY).time().replace(tzinfo=None)
             todays_bars = []
@@ -149,10 +144,12 @@ class SnapshotBuilder:
                 local = start.astimezone(NY)
                 if start + timedelta(seconds=60) > completed_until:
                     continue
-                if local.hour < 4 or local.time().replace(tzinfo=None) >= cutoff_clock:
+                bar_clock = local.time().replace(tzinfo=None)
+                if local.hour < 4 or bar_clock >= cutoff_clock:
                     continue
                 session = local.date().isoformat()
-                by_session[session] = by_session.get(session, Decimal(0)) + Decimal(str(bar["v"]))
+                volume = Decimal(str(bar["v"]))
+                by_session[session] = by_session.get(session, Decimal(0)) + volume
                 if session == today:
                     todays_bars.append({
                         "start": start.isoformat(), "open": str(bar["o"]), "high": str(bar["h"]),
@@ -162,32 +159,45 @@ class SnapshotBuilder:
                         "bar_end": (start + timedelta(seconds=60)).isoformat(),
                         "observed_received_at": history_received,
                     })
-            facts = dict(metadata.get(symbol, {}))
-            # Never invent float, catalyst, or historical volume when inputs are absent.
-            if previous.get("c") is not None:
-                facts["previous_close"] = str(previous["c"])
+                elif session in prior_sessions:
+                    volumes_at_clock.setdefault(bar_clock.isoformat(), {})[session] = volume
+            recent_bars = sorted(todays_bars, key=lambda b: b["start"])[-12:]
+            recent_clocks = {parse_time(bar["start"]).astimezone(NY).time().isoformat() for bar in recent_bars}
+            same_clock_medians = {clock: str(median(volumes_at_clock[clock].values()))
+                                  for clock in recent_clocks if clock in volumes_at_clock}
             baseline = [
                 {"session": session, "clock": cutoff_clock.isoformat(), "volume": str(by_session[session]),
-                 "feed": self.config.data_feed, "known_at": stamp}
+                 "feed": self.config.data_feed, "known_at": history_received}
                 for session in prior_sessions if session in by_session
             ]
             result.append({
-                "symbol": symbol, "now": stamp, "feed": self.config.data_feed,
+                "symbol": symbol, "feed": self.config.data_feed,
                 "session": {"date": today, "is_trading_day": self._calendar_cache[2],
                             "source": "Alpaca exchange calendar"},
-                "quote": {"bid": str(q["bp"]) if "bp" in q else None,
-                          "ask": str(q["ap"]) if "ap" in q else None,
-                          "timestamp": q.get("t"), "received_at": stamp, "feed": self.config.data_feed},
-                "last_trade": {"symbol": symbol, "price": str(trade["p"]) if "p" in trade else None,
-                               "timestamp": trade.get("t"), "received_at": stamp, "feed": self.config.data_feed},
-                "bars": sorted(todays_bars, key=lambda b: b["start"])[-12:],
-                "facts": facts,
+                "bars": recent_bars,
+                "facts": dict(metadata.get(symbol, {})),
                 "rvol": {"current_volume": str(by_session[today]) if today in by_session else None,
                          "as_of": completed_until.isoformat(), "feed": self.config.data_feed,
                          "prior_sessions": prior_sessions, "history": baseline},
+                "same_clock_volume_median": {"feed": self.config.data_feed, "medians": same_clock_medians},
                 "provenance": {"mode": "paper", "market_data": "Alpaca " + self.config.data_feed,
                                "metadata": "operator-supplied point-in-time facts",
                                "historical_adjustment": "raw", "synthetic": False},
             })
+        raw_snapshots = self.client.snapshots(self.config.watchlist)
+        stamp = self.clock().isoformat().replace("+00:00", "Z")
+        for row in result:
+            raw = raw_snapshots.get(row["symbol"], {})
+            quote = raw.get("latestQuote") or {}
+            trade = raw.get("latestTrade") or {}
+            previous = raw.get("prevDailyBar") or {}
+            row["now"] = stamp
+            row["quote"] = {"bid": str(quote["bp"]) if "bp" in quote else None,
+                            "ask": str(quote["ap"]) if "ap" in quote else None,
+                            "timestamp": quote.get("t"), "received_at": stamp, "feed": self.config.data_feed}
+            row["last_trade"] = {"symbol": row["symbol"], "price": str(trade["p"]) if "p" in trade else None,
+                                 "timestamp": trade.get("t"), "received_at": stamp, "feed": self.config.data_feed}
+            if previous.get("c") is not None:
+                row["facts"]["previous_close"] = str(previous["c"])
         return result
 

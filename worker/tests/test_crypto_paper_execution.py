@@ -142,6 +142,21 @@ class HostLockTests(unittest.TestCase):
                 crypto_execution.PAPER_API_HOST = original
         self.assertEqual(transport.calls, [])
 
+    def test_lookup_refuses_an_unapproved_origin_and_unvalidated_client_id(self):
+        transport = RecordingTransport()
+        with tempfile.TemporaryDirectory() as directory:
+            client = CryptoPaperClient(crypto_ready(directory), transport=transport, clock=lambda: SATURDAY)
+            with self.assertRaisesRegex(CryptoPaperError, "invalid_client_order_id"):
+                client.lookup_order("mlab_test1234&unexpected=1")
+            original = crypto_execution.PAPER_API_HOST
+            crypto_execution.PAPER_API_HOST = "https://unapproved.invalid"
+            try:
+                with self.assertRaisesRegex(CryptoPaperHostError, "crypto_order_host_refused"):
+                    client.lookup_order(LIMIT["client_order_id"])
+            finally:
+                crypto_execution.PAPER_API_HOST = original
+        self.assertEqual(transport.calls, [])
+
     def test_submit_to_live_url_does_not_call_transport(self):
         transport = RecordingTransport()
         with tempfile.TemporaryDirectory() as directory:

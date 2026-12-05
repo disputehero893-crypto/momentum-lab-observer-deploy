@@ -7,6 +7,7 @@ every cycle). Tests always injected a builder, which is why it was not caught.
 """
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import json
 import os
 import sqlite3
@@ -15,14 +16,17 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from momentum.alpaca import BrokerError
+from momentum.alpaca import BrokerError, parse_time
 from momentum.data import SnapshotBuilder
 from momentum.day_trade_session import DayTradeEquitySession
 from momentum.journal import Journal
 from momentum.market_observation import market_watch_from_snapshots
 from momentum.models import NY
 from momentum.observation import ObservationWorker, StockPaperClient, _FailSoftSnapshotBuilder
+from momentum.risk import RiskConfig, RiskManager
 from momentum.server import Application
+from momentum.strategy import evaluate_setup, load_strategy
+from test_liquid_iex_v2 import msft_lab_holdout_snapshot
 from test_paper_trading_release import PaperFake, _mutations
 from worker_fakes import armed_config
 
@@ -128,19 +132,36 @@ class ServePaperStrategySnapshotTests(unittest.TestCase):
             venue = PaperFake(cfg)
             builder = _Builder(venue)
             worker, _journal = _worker(cfg, venue, builder)
-            with patch.object(ObservationWorker, "_regular_session_open", return_value=False):
-                with worker:
-                    result = worker.cycle()
+            watch = worker.market_collector.collect()
+            watch["session"]["status"] = "closed"
+            worker._session_ledger_factory = None
+            with patch.object(worker.market_collector, "collect", return_value=watch), worker:
+                result = worker.cycle()
             self.assertEqual((builder.prepared, builder.built), (0, 0))
             self.assertIn("strategy_idle_regular_session_closed", result["blockers"])
             self.assertNotIn("strategy_inputs_unavailable", result["blockers"])
+            health = worker.execution_status()["stock_strategy"]
+            self.assertEqual(health["session_errors"], ["strategy_idle_regular_session_closed"])
+            self.assertFalse(health["snapshots_requested"])
+            self.assertEqual(_mutations(venue), [])
+
+    def test_unavailable_calendar_is_distinct_from_a_closed_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = armed_config(directory)
+            venue = PaperFake(cfg)
+            builder = _Builder(venue)
+            worker, _journal = _worker(cfg, venue, builder)
+            with worker:
+                result = worker.cycle()
+            self.assertEqual((builder.prepared, builder.built), (0, 0))
+            self.assertEqual(result["session"]["errors"], ["strategy_calendar_unavailable"])
             self.assertEqual(_mutations(venue), [])
 
     def test_build_failure_fails_closed_but_keeps_reconciliation(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg = armed_config(directory)
             venue = PaperFake(cfg)
-            builder = _Builder(venue, fail_build=True)
+            builder = _Builder(venue, fail_prepare=True, fail_build=True)
             worker, _journal = _worker(cfg, venue, builder)
             with patch.object(ObservationWorker, "_regular_session_open", return_value=True):
                 with worker:
@@ -148,10 +169,11 @@ class ServePaperStrategySnapshotTests(unittest.TestCase):
             self.assertIn("strategy_snapshot_build_failed", result["blockers"])
             self.assertIn("no_current_snapshots", result["blockers"])
             self.assertEqual(result["strategy_snapshot_error"], "BrokerError")
+            self.assertEqual((builder.prepared, builder.built), (1, 1))
             self.assertTrue(result["session"]["connected"])  # reconciliation still ran
             self.assertEqual(_mutations(venue), [])
 
-    def test_prepare_failure_skips_session_build(self):
+    def test_prepare_failure_retries_with_fresh_session_build(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg = armed_config(directory)
             venue = PaperFake(cfg)
@@ -160,10 +182,10 @@ class ServePaperStrategySnapshotTests(unittest.TestCase):
             with patch.object(ObservationWorker, "_regular_session_open", return_value=True):
                 with worker:
                     result = worker.cycle()
-            self.assertEqual(builder.built, 0)
-            self.assertIn("strategy_inputs_unavailable", result["blockers"])
+            self.assertEqual(builder.built, 1)
+            self.assertNotIn("strategy_inputs_unavailable", result["blockers"])
             self.assertEqual(worker.execution_status()["stock_strategy"]["prepare_error"], "BrokerError")
-            self.assertEqual(_mutations(venue), [])
+            self.assertEqual(len(_mutations(venue)), 1)
 
     def test_kill_switch_still_blocks_entries_with_real_snapshots(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -243,6 +265,49 @@ class SnapshotBuilderIncrementalTests(unittest.TestCase):
             # Out-of-range rows are filtered, never double counted.
             self.assertEqual(first[0]["rvol"]["current_volume"], "100")
             self.assertEqual(len(first[0]["rvol"]["history"]), 1)
+
+    def test_quote_and_prior_sessions_make_a_v2_setup_without_fixture_medians(self):
+        fixture = msft_lab_holdout_snapshot()
+        now = parse_time(fixture["now"])
+        history = [
+            {"t": day + "T11:12:00-04:00", "v": 2000}
+            for day in fixture["rvol"]["prior_sessions"]
+        ]
+        recent = [
+            {"t": row["start"], "o": row["open"], "h": row["high"], "l": row["low"],
+             "c": row["close"], "v": row["volume"]}
+            for row in fixture["bars"]
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            config = self._config(directory)
+            config.watchlist = ("MSFT",)
+            quote = {"bp": "397.72", "ap": "397.90", "t": now.isoformat()}
+            client = SimpleNamespace(
+                calendar=lambda start, end: [
+                    {"date": day} for day in fixture["rvol"]["prior_sessions"] + [fixture["session"]["date"]]
+                ],
+                bars=lambda symbol, start, end: recent if start.startswith("2026-07-28") else history,
+                snapshots=lambda symbols: {"MSFT": {"latestQuote": quote,
+                    "latestTrade": {"p": "397.90", "t": now.isoformat()}, "prevDailyBar": {"c": "390"}}},
+            )
+            builder = SnapshotBuilder(client, config, clock=lambda: now)
+            snapshot, = builder.build_watchlist()
+            self.assertEqual(snapshot["same_clock_volume_median"]["medians"], {"11:12:00": "2000"})
+            self.assertEqual(snapshot["quote"]["timestamp"], now.isoformat())
+            strategy = load_strategy()
+            setup = evaluate_setup(snapshot, strategy)
+            self.assertTrue(setup.accepted, setup.to_dict())
+            risk = RiskConfig.for_stock_strategy(strategy, {})
+            self.assertEqual((risk.per_trade_risk, risk.max_daily_loss, risk.max_notional),
+                             (Decimal("25"), Decimal("75"), Decimal("1000")))
+            account = {"mode": "paper", "session_date": fixture["session"]["date"], "as_of": now.isoformat(),
+                       "equity": 10000, "buying_power": 10000, "realized_pnl": 0, "fees": 0,
+                       "unrealized_pnl": 0, "position_qty": 0, "open_order_qty": 0}
+            self.assertTrue(RiskManager(risk).assess(setup.intent, account, snapshot["quote"], now,
+                                                    connected=True, reconciled=True).accepted)
+            quote["bp"] = "397.60"
+            snap_too_wide, = builder.build_watchlist()
+            self.assertEqual(evaluate_setup(snap_too_wide, load_strategy()).reasons, ("spread_too_wide",))
 
     def test_missing_metadata_is_empty_for_liquid_preset_but_blocks_float_catalyst(self):
         with tempfile.TemporaryDirectory() as directory:

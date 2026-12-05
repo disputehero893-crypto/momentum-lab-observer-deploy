@@ -300,7 +300,7 @@ class ObservationCoverageTests(unittest.TestCase):
             raise BrokerError("fixture builder failure")
         self.fixture.build_watchlist = broken
         with self.fixture.worker() as worker:
-            sentinel = {"collected_at": "2026-10-16T13:35:05Z"}
+            sentinel = {"collected_at": "2026-10-16T13:35:05Z", "rows": []}
             with patch.object(worker.market_collector, "collect", return_value=sentinel) as collect, \
                     patch("momentum.observation.market_data_evidence", return_value={"verified": False}):
                 snapshots, data, blockers, watch = worker._snapshots()

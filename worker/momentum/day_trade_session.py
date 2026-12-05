@@ -27,7 +27,8 @@ from typing import Any, Callable
 
 from .activities import crypto_paper_pair
 from .alpaca import PaperDisabled, parse_time
-from .day_trade_core import DTBar, cents_down
+from .day_trade_core import DTBar, REGULAR_CLOSE, REGULAR_OPEN, SessionClock, cents_down, cost_allowance
+from .ledger import paper_session_ledger_valid
 from .models import NY, Decision, plain
 from .small_cap_candle_patterns_iex_v1 import PROFILE_ID, CandleIexV1Params, SmallCapCandlePatternsIexV1
 
@@ -157,6 +158,8 @@ class DayTradeEquitySession:
         self.blockers = [] if self.profile == PROFILE_ID else ["day_trade_profile_not_selected"]
         self.blockers += list(self.engine.blockers)
         self._day = None
+        self._trading_day: bool | None = None
+        self._last_calendar_attempt = None
         self._applied: dict[str, int] = {}
         self._last_scan = None
         self._pending_scan_event: dict | None = None
@@ -218,19 +221,34 @@ class DayTradeEquitySession:
         return "day-trade-" + day.isoformat()
 
     def _start_day(self, day) -> None:
-        close = None
-        try:
-            rows = self.provider.calendar(day.isoformat(), day.isoformat())
-            for row in rows or []:
-                if row.get("date") == day.isoformat() and row.get("close"):
-                    hh, mm = str(row["close"]).split(":")[:2]
-                    close = time(int(hh), int(mm))
-        except Exception:
-            close = None
-        self.engine.start_session(day, close)
+        self.engine.start_session(day)
         self.engine.positions, self.engine.pending = {}, {}
         self._day, self._applied, self._last_scan, self._pending_scan_event = day, {}, None, None
         self._last_bar, self._loaded = {}, set()
+        self._trading_day = False if day.weekday() >= 5 else None
+        self._last_calendar_attempt = None
+
+    def _check_calendar(self, now) -> None:
+        if self._trading_day is not None or (self._last_calendar_attempt is not None
+                and (now - self._last_calendar_attempt).total_seconds() < SCAN_INTERVAL_SECONDS):
+            return
+        self._last_calendar_attempt = now
+        day = self._day.isoformat()
+        try:
+            rows = self.provider.calendar(day, day)
+            if rows == []:
+                self._trading_day = False
+                return
+            if not isinstance(rows, list) or len(rows) != 1 or rows[0]["date"] != day:
+                return
+            opened = time.fromisoformat(rows[0]["open"])
+            close = time.fromisoformat(rows[0]["close"])
+            if opened != REGULAR_OPEN or not opened < close <= REGULAR_CLOSE:
+                return
+        except (RuntimeError, ValueError, TypeError, KeyError, OSError):
+            return
+        self.engine.clock = SessionClock.for_day(self._day, close)
+        self._trading_day = True
 
     # ---- reconcile (own scope only) ----------------------------------------------
     def _reconcile(self, now) -> dict:
@@ -408,21 +426,32 @@ class DayTradeEquitySession:
                         seen.add(str(cid))
             now = self.clock()
             age = max((now - parse_time(quote[k])).total_seconds() for k in ("timestamp", "received_at"))
-            state = RiskState(exposure=exposure, realized_daily_pnl=Decimal(str(ledger["realized_pnl"])),
+            net_pnl = Decimal(str(ledger["realized_pnl"])) - Decimal(str(ledger["fees"]))
+            state = RiskState(exposure=exposure, realized_daily_pnl=net_pnl,
                               open_positions=count, feed_age_ms=int(age * 1000) if age >= 0 else -1,
                               kill_switch=self.journal.kill_switch().get("enabled") is not False,
                               seen_order_ids=frozenset(seen))
-            return check_paper_intent(
-                PaperIntent(intent["symbol"], Decimal(str(intent["qty"])), Decimal(str(intent["entry_limit"])),
-                            PaperClient.client_order_id(intent)),
+            qty, price = _whole(intent["qty"]), Decimal(str(intent["entry_limit"]))
+            approved, reason = check_paper_intent(
+                PaperIntent(intent["symbol"], Decimal(qty), price, PaperClient.client_order_id(intent)),
                 state, limits_for_risk(self.risk_config, feed=self.config.data_feed))
+            if not approved:
+                return approved, reason
+            stop = Decimal(str(intent["stop_price"]))
+            if not stop.is_finite() or not 0 < stop < price:
+                return False, "paper_intent_screen_failed"
+            caps = self.engine.caps
+            planned_loss = qty * (price - stop + cost_allowance(price, caps.cost_floor))
+            if planned_loss > caps.daily_loss + net_pnl:
+                return False, "daily_loss_remaining_insufficient"
+            return approved, reason
         except Exception:
             return False, "paper_intent_screen_failed"
 
     # ---- cycle -------------------------------------------------------------------
     def cycle(self, *, execute: bool, session_ledger: dict | None, allow_entries: bool = True) -> dict:
         status = {"profile": self.profile, "active": False, "execute": bool(execute), "blockers": list(self.blockers),
-                  "actions": [], "decisions": [], "errors": [], "orders_submitted": 0}
+                  "actions": [], "decisions": [], "exit_fills": [], "errors": [], "orders_submitted": 0}
         self.last_status = status
         if self.blockers:
             return plain(status)
@@ -430,6 +459,7 @@ class DayTradeEquitySession:
         day = now.astimezone(NY).date()
         if day != self._day:
             self._start_day(day)
+        self._check_calendar(now)
         run_id = self._run_id(day)
         evidence = self._reconcile(now)
         self.last_evidence = evidence
@@ -437,6 +467,15 @@ class DayTradeEquitySession:
         reconciled = not evidence["errors"]
         if reconciled:
             self._apply_fills(evidence)
+            # Log a terminal order's confirmed cumulative fill once, including
+            # any executed shares of an order later canceled or expired.
+            status["exit_fills"] = [
+                {"client_order_id": client_id, "symbol": order["symbol"], "qty": qty, "price": str(price),
+                 "reason": request["intent"].get("reason"), "pattern": request["intent"].get("pattern"),
+                 "filled_at": order.get("filled_at") or order.get("updated_at"), "status": order["status"]}
+                for client_id, request, order, qty, price in evidence["fills"]
+                if order["side"] == "sell" and order["status"] in TERMINAL and order["status"] != "rejected"
+            ]
         orphans = []
         for symbol, pos in evidence["owned"].items():
             if symbol not in self.engine.positions:
@@ -444,15 +483,17 @@ class DayTradeEquitySession:
                 orphans.append(Decision(True, ("exit", "orphan_flatten"), {
                     "symbol": symbol, "side": "sell", "action": "exit", "qty": pos["qty"], "reason": "orphan_flatten",
                     "pattern": "unknown", "mode": "paper", "profile": PROFILE_ID}, profile=PROFILE_ID))
-        ledger_ok = isinstance(session_ledger, dict) and session_ledger.get("complete") is True
+        ledger_ok = paper_session_ledger_valid(session_ledger, now)
         control = self.journal.kill_switch()
         halted = bool(control.get("enabled")) or not allow_entries
-        engine_ok = self.engine.clock is not None and self.engine.clock.in_regular_session(now)
+        engine_ok = self._trading_day is True and self.engine.clock.in_regular_session(now)
+        if self._trading_day is None:
+            status["errors"].append("day_trade_calendar_unavailable")
         decisions = []
-        if engine_ok:
-            local = now.astimezone(NY).time()
-            if (self._last_scan is None or (now - self._last_scan).total_seconds() >= SCAN_INTERVAL_SECONDS) \
-                    and local <= time(11, 30):
+        if engine_ok and not self.engine.clock.must_flatten(now):
+            entry_time = self.engine.clock.entries_allowed(now)
+            if entry_time and (self._last_scan is None
+                    or (now - self._last_scan).total_seconds() >= SCAN_INTERVAL_SECONDS):
                 self._last_scan = now
                 try:
                     self.engine.refresh_candidates(now)
@@ -461,8 +502,10 @@ class DayTradeEquitySession:
                         scanned_at=now, profile=self.profile)
                 except Exception:
                     status["errors"].append("day_trade_scanner_failed")
-            symbols = sorted(self.engine.positions) + [s for s in sorted(self.engine.candidates)
-                                                       if s not in self.engine.positions and self.scope.allows(s)]
+            symbols = sorted(self.engine.positions)
+            if entry_time:
+                symbols.extend(s for s in sorted(self.engine.candidates)
+                               if s not in self.engine.positions and self.scope.allows(s))
             try:
                 for bar in self._bars(symbols[:MAX_SYMBOLS], now):
                     decisions.extend(self.engine.on_bar(bar))
@@ -476,7 +519,13 @@ class DayTradeEquitySession:
                     marks[symbol] = Decimal(quote["bid"])
             except Exception:
                 pass
-        decisions.extend(self.engine.manage(now, marks))
+        management_at = self.clock()
+        force_flatten = self.engine.clock.must_flatten(management_at)
+        if force_flatten:
+            # The cutoff can arrive during a bar or quote read. Replace candle
+            # exits with the full-position instructions from manage().
+            decisions = [d for d in decisions if (d.intent or {}).get("side") != "sell"]
+        decisions.extend(self.engine.manage(management_at, marks))
         # Between 1-minute bars the stop is also watched on the live bid.
         exiting = {(d.intent or {}).get("symbol") for d in decisions if d.accepted and (d.intent or {}).get("side") == "sell"}
         for symbol, pos in self.engine.positions.items():
@@ -484,9 +533,11 @@ class DayTradeEquitySession:
                 decisions.append(self.engine._exit(symbol, pos["qty"],
                                                    "breakeven_stop" if pos["partial_done"] else "stop", pos["stop"]))
         decisions.extend(orphans)
-        status["active"] = bool(execute and reconciled and ledger_ok)
+        status["active"] = bool(execute and reconciled and ledger_ok and engine_ok)
         status["decisions"] = [plain({"accepted": d.accepted, "reasons": list(d.reasons),
-                                      "symbol": (d.intent or {}).get("symbol") or d.metrics.get("symbol")})
+                                      "symbol": (d.intent or {}).get("symbol") or d.metrics.get("symbol"),
+                                      **({"pattern_reasons": d.metrics["reasons"]} if d.reasons[:1] == ("no_pattern",)
+                                         and "reasons" in d.metrics else {})})
                                for d in decisions if d.accepted or d.reasons[:1] not in (("not_a_candidate",),)][-20:]
         risk_config_id = self.risk_config.config_id
 
@@ -498,6 +549,12 @@ class DayTradeEquitySession:
                     raise PaperDisabled("Paper execution configuration is not approved")
                 if side == "buy" and (self.journal.kill_switch().get("enabled") or not allow_entries):
                     raise PaperDisabled("New entries are durably halted")
+                if side == "buy":
+                    checked_at = self.clock()
+                    if not self.engine.clock.entries_allowed(checked_at):
+                        raise PaperDisabled("after_entry_cutoff")
+                    if not paper_session_ledger_valid(session_ledger, checked_at):
+                        raise PaperDisabled("complete_current_session_pnl_and_fee_ledger_missing")
                 return True
             return check
 
@@ -518,12 +575,18 @@ class DayTradeEquitySession:
                     action["kind"] = "day_trade_exit"
                     if not execute or sym not in evidence["owned"]:
                         action["skipped"] = "not_executing_or_not_owned"
+                    elif not reconciled:
+                        action["skipped"] = "paper_position_not_reconciled"
                     elif any(o.get("symbol") == sym and o.get("side") == "sell" for o in evidence["open_own"]):
                         action["skipped"] = "exit_already_working"
                         for o in evidence["open_own"]:
                             if o.get("symbol") == sym and o.get("side") == "sell":
                                 placed = parse_time(o.get("submitted_at") or self.clock().isoformat())
-                                if (self.clock() - placed).total_seconds() >= self.params.limit_ttl_seconds:
+                                if (force_flatten and _whole(o["qty"]) - _whole(o.get("filled_qty") or 0)
+                                        < evidence["owned"][sym]["qty"]):
+                                    self.provider.cancel(o, self.journal, run_id, guard=self.execution_guard)
+                                    action["skipped"] = "partial_exit_canceled_for_flatten"
+                                elif (self.clock() - placed).total_seconds() >= self.params.limit_ttl_seconds:
                                     # Re-price next cycle at the then-current bid.
                                     self.provider.cancel(o, self.journal, run_id, guard=self.execution_guard)
                                     action["skipped"] = "stale_exit_canceled_for_reprice"
@@ -542,8 +605,12 @@ class DayTradeEquitySession:
                                  "observed_at": self.clock().isoformat(), "feed": self.config.data_feed,
                                  "reason": intent.get("reason"), "pattern": intent.get("pattern"), "paper_only": True,
                                  "live_enabled": False}
-                        self.provider.submit(order, self.journal, run_id, quote=quote, guard=guard("sell"), scope=self.scope)
+                        submitted = self.provider.submit(
+                            order, self.journal, run_id, quote=quote, guard=guard("sell"), scope=self.scope)
                         action["submitted"] = True
+                        if submitted.get("status") != "rejected":
+                            action["client_order_id"] = submitted.get("client_order_id")
+                            action["qty"] = qty
                 else:
                     action["kind"] = "day_trade_entry"
                     if not (execute and reconciled and ledger_ok and not halted and not status["errors"]):

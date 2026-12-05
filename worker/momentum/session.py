@@ -12,9 +12,12 @@ import uuid
 
 from .alpaca import BrokerError, PaperDisabled, parse_time
 from .data import SnapshotBuilder
+from .day_trade_core import REGULAR_CLOSE, SessionClock
 from .journal import Journal, canonical_json
+from .ledger import paper_session_ledger_fresh, paper_session_ledger_valid
 from .lease import WorkerLease
 from .models import NY, plain
+from .presets import PROFILE_LIQUID_IEX_V2
 from .risk import RiskConfig, RiskManager
 from .strategy import evaluate_setup, evaluate_exit, load_strategy
 from .ai_advisor import AIAdvisor, PRIORITY
@@ -41,7 +44,7 @@ class PaperSession:
         self.builder = snapshot_builder or SnapshotBuilder(provider, config)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.strategy = load_strategy(config.strategy_overrides)
-        self.risk = RiskManager(RiskConfig(**config.risk_overrides))
+        self.risk = RiskManager(RiskConfig.for_stock_strategy(self.strategy, config.risk_overrides))
         self.lease = WorkerLease(config.db_path)
         self._owner = False
         self.expected_account_id = expected_account_id
@@ -330,7 +333,8 @@ class PaperSession:
         except Exception:
             return False, "paper_intent_screen_failed"
 
-    def cycle(self, *, snapshots=None, session_ledger=None, execute=False, allow_entries=True):
+    def cycle(self, *, snapshots=None, session_ledger=None, execute=False, allow_entries=True,
+              market_skip_reason=None, market_close=None):
         """Run once with fresh provider evidence. `execute` defaults False.
 
         session_ledger must contain complete=True, session_date, as_of,
@@ -348,22 +352,22 @@ class PaperSession:
         if type(execute) is not bool:
             raise ValueError("execute must be an explicit boolean")
         start = self.clock()
-        day = start.astimezone(NY).date().isoformat()
+        session_day = start.astimezone(NY).date()
+        day = session_day.isoformat()
+        close = min(market_close, REGULAR_CLOSE) if market_close is not None else None
+        stock_clock = (SessionClock.for_day(session_day, close)
+                       if self.strategy.profile == PROFILE_LIQUID_IEX_V2 else None)
+        if market_skip_reason or stock_clock and not stock_clock.entries_allowed(start):
+            allow_entries = False
         run_id = "paper-"+day
         cycle_id = uuid.uuid4().hex
         actions, decisions = [], []
         errors = []
-        ledger = session_ledger or {}
-        try:
-            ledger_valid = (ledger.get("complete") is True and ledger.get("session_date") == day
-                            and isinstance(ledger.get("source"), str) and bool(ledger["source"])
-                            and 0 <= (start-parse_time(ledger.get("as_of"))).total_seconds() <= 5
-                            and Decimal(str(ledger.get("fees"))).is_finite()
-                            and Decimal(str(ledger.get("fees"))) >= 0
-                            and Decimal(str(ledger.get("realized_pnl"))).is_finite())
-        except (ValueError, TypeError, ArithmeticError):
-            ledger_valid = False
-        if not ledger_valid:
+        ledger = session_ledger if isinstance(session_ledger, dict) else {}
+        ledger_valid = paper_session_ledger_valid(ledger, start)
+        if market_skip_reason:
+            errors.append(market_skip_reason)
+        elif not ledger_valid:
             errors.append("complete_current_session_pnl_and_fee_ledger_missing")
         try:
             evidence = self._reconcile(run_id, start)
@@ -387,7 +391,7 @@ class PaperSession:
                 errors.append("session_changed_during_cycle")
             if (now-parse_time(evidence["as_of"])).total_seconds() > 5:
                 errors.append("account_reconciliation_became_stale")
-            if ledger_valid and (now-parse_time(ledger["as_of"])).total_seconds() > 5:
+            if not market_skip_reason and ledger_valid and not paper_session_ledger_fresh(ledger["as_of"], now):
                 errors.append("session_ledger_became_stale")
             account = {
                 "mode": "paper", "session_date": day, "as_of": evidence["as_of"],
@@ -439,11 +443,12 @@ class PaperSession:
                     raise PaperDisabled("Complete current account/order/position/fee reconciliation required")
                 if not 0 <= (now-parse_time(evidence["as_of"])).total_seconds() <= 5:
                     raise PaperDisabled("Account reconciliation stale before submission")
-                if not ledger_valid or not 0 <= (now-parse_time(ledger["as_of"])).total_seconds() <= 5:
+                if not ledger_valid or not paper_session_ledger_fresh(ledger["as_of"], now):
                     raise PaperDisabled("Session P&L/fee ledger stale before submission")
                 if now.astimezone(NY).date().isoformat() != day:
                     raise PaperDisabled("Session changed before submission")
-                if side == "buy" and (not allow_entries or latest_control.get("enabled") or self.risk.locked):
+                if side == "buy" and (not allow_entries or latest_control.get("enabled") or self.risk.locked
+                                      or stock_clock and not stock_clock.entries_allowed(now)):
                     raise PaperDisabled("New entries are durably halted")
 
             ai = self._active_advisor()
@@ -493,8 +498,11 @@ class PaperSession:
                                           halt_new_entries=not allow_entries or bool(control.get("enabled") and not control.get("flatten_requested")))
                 checkpoint("decision-"+symbol)
                 position = next((p for p in evidence["positions"] if p["symbol"] == symbol), None)
+                force_exit = checked.reasons[0] if checked.metrics.get("flatten_required") else None
+                if force_exit is None and stock_clock and stock_clock.must_flatten(now):
+                    force_exit = "session_end"
                 exit_decision = evaluate_exit(position, snapshot, self.strategy,
-                                             force_reason=checked.reasons[0] if checked.metrics.get("flatten_required") else None) if position else None
+                                             force_reason=force_exit) if position else None
                 decisions.append({"symbol": symbol, "strategy": setup.to_dict(), "risk": checked.to_dict(),
                                   "exit": exit_decision.to_dict() if exit_decision else None})
                 signal = self._ai_signal(ai, symbol)
@@ -592,7 +600,7 @@ class PaperSession:
                     lambda: signal.to_dict()) if signal else None})
                 self._ai_safe(lambda: ai.note_candidate(source, checked.intent, signal,
                                                         submitted=action["submitted"], outcome="entry_intent"))
-            if not by_symbol:
+            if not by_symbol and not market_skip_reason:
                 errors.append("no_current_snapshots")
             result = {"mode": "paper", "provenance": "provider_observations", "run_id": run_id,
                       "cycle_id": cycle_id, "as_of": now.isoformat(), "connected": True,

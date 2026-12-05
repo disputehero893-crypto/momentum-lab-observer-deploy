@@ -137,6 +137,30 @@ class ModeDefaultTests(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
+    def test_ai_ack_is_pending_until_fill_is_reconciled(self):
+        order = {}
+        calls = []
+
+        def transport(method, url, headers, payload):
+            calls.append(method)
+            if method == "POST":
+                order.update(payload)
+                return {**order, "status": "accepted", "filled_qty": "0"}
+            return {**order, "status": "filled", "filled_qty": order["qty"], "filled_avg_price": "100"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            loop, _ = make_loop(directory, StubModel(reply("enter", size=0.5)), transport=transport)
+            _, sent = two_cycles(loop)
+            self.assertEqual(sent["decisions"][-1]["reason"], "crypto_order_pending")
+            self.assertEqual(loop.positions, {})
+            self.assertEqual(loop.trader.book.entries_today(), 0)
+            confirmed = loop.cycle({})
+            self.assertEqual(confirmed["orders_submitted"], 0)
+            self.assertEqual(confirmed["decisions"][-1]["action"], "buy")
+            self.assertEqual(loop.trader.book.entries_today(), 1)
+            self.assertEqual(loop.trader.book.open[PAIR]["entry"], "100")
+            self.assertEqual(calls, ["POST", "GET"])
+
     def test_armed_ai_entry_reaches_only_the_paper_host(self):
         with tempfile.TemporaryDirectory() as directory:
             transport = Transport()
@@ -239,6 +263,7 @@ class GateTests(unittest.TestCase):
                                    transport=transport)
             two_cycles(loop)
             mono.t += 601
+            transport.market_price = "100.3"
             loop.cycle(watch(NOW, "100.3", "100.32"))   # asks for the exit decision
             out = loop.cycle(watch(NOW, "100.3", "100.32"))
             self.assertEqual(out["decisions"][-1]["reason"], "ai_exit")

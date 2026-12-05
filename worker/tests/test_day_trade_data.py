@@ -342,12 +342,10 @@ class BuildTests(unittest.TestCase):
 
     def test_flag_and_keys_do_not_touch_profile_or_review_hash(self):
         from momentum.config import Config
-        hosted = {"MOMENTUM_MODE": "paper", "WATCHLIST": "AAPL,MSFT,SPY",
-                  "CRYPTO_WATCHLIST": "BTC/USD,ETH/USD,SOL/USD", "CRYPTO_PAPER_EXECUTION_ENABLED": "true"}
-        pinned = "2e443731843a50fe8b51cf520f5c4764cdafd6c2dafcf5f29131d1cfd0daaba5"   # hosted shape on main
-        with_flag = Config.from_env({**hosted, **self.ENV, dd.ENABLE_FLAG: "true", "FMP_API_KEY": FAKE_KEY})
+        from tests.test_day_trade_profiles import HOSTED_SHAPE_ENV, HOSTED_SHAPE_HASH
+        with_flag = Config.from_env({**HOSTED_SHAPE_ENV, **self.ENV, dd.ENABLE_FLAG: "true", "FMP_API_KEY": FAKE_KEY})
         self.assertEqual(with_flag.day_trade_profile, "")
-        self.assertEqual(with_flag.review_hash(), pinned)
+        self.assertEqual(with_flag.review_hash(), HOSTED_SHAPE_HASH)
         self.assertEqual(Config.from_env({"MOMENTUM_MODE": "demo", dd.ENABLE_FLAG: "1"}).review_hash(),
                          Config.from_env({"MOMENTUM_MODE": "demo"}).review_hash())
         self.assertNotIn(FAKE_KEY, json.dumps(with_flag.public(), default=str))

@@ -46,6 +46,12 @@ class SessionClockTests(unittest.TestCase):
         self.assertTrue(clock.in_regular_session(at(9, 30)))
         self.assertFalse(clock.in_regular_session(at(16, 0)))
 
+    def test_weekend_is_never_an_entry_session(self):
+        saturday = date(2026, 12, 5)
+        clock = SessionClock.for_day(saturday)
+        self.assertFalse(clock.in_regular_session(at(10, 0, saturday)))
+        self.assertFalse(clock.entries_allowed(at(10, 0, saturday)))
+
 
 class BarTests(unittest.TestCase):
     def test_fresh_within_ten_seconds(self):

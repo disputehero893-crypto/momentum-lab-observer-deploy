@@ -183,7 +183,7 @@ class SessionBranchTests(unittest.TestCase):
         self.assertEqual(self.posts(), 0)
 
     def test_entry_guard_rejects_ledger_that_went_stale(self):
-        ledger = dict(self.venue.ledger(), as_of=(self.venue.now - timedelta(seconds=4)).isoformat())
+        ledger = dict(self.venue.ledger(), as_of=(self.venue.now - timedelta(seconds=14)).isoformat())
         with self.session() as session:
             self.wrap_assess(session, lambda: self.venue.advance(2))
             result = self.cycle(session, ledger=ledger)
