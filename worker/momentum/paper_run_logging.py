@@ -49,6 +49,7 @@ EVENT_KINDS = frozenset({
     "skip",
     # Day-trade scanner results (tickers, score/reason, timestamp). Survives restarts.
     "scanner_picks",
+    "crypto_reconciliation",
 })
 
 TRADE_EVENT_KINDS = frozenset({"signal", "entry", "exit", "stop", "skip"})
@@ -334,10 +335,18 @@ class PaperRunLogger:
         ):
             raise PaperRunLoggingError("request_invalid")
         if payload is not None:
-            if not isinstance(payload, dict) or payload.get("owner_id") != self.owner:
-                raise PaperRunLoggingError("request_invalid")
-            if payload.get("mode") not in {None, "paper"}:
-                raise PaperRunLoggingError("mode_rejected")
+            if isinstance(payload, list):
+                if (method, table) != ("POST", "paper_events") or not 1 <= len(payload) <= 250:
+                    raise PaperRunLoggingError("request_invalid")
+                if any(not isinstance(row, dict) or row.get("kind") != "signal_evaluated"
+                       or not isinstance(row.get("payload"), dict) or row["payload"].get("mode") != "paper"
+                       for row in payload):
+                    raise PaperRunLoggingError("request_invalid")
+            for row in payload if isinstance(payload, list) else [payload]:
+                if not isinstance(row, dict) or row.get("owner_id") != self.owner:
+                    raise PaperRunLoggingError("request_invalid")
+                if row.get("mode") not in {None, "paper"}:
+                    raise PaperRunLoggingError("mode_rejected")
             _json_bytes(payload, MAX_REQUEST_BYTES, "request_too_large")
         url = self.base + table + ("?" + urlencode(params) if params else "")
         headers = {
@@ -451,6 +460,19 @@ class PaperRunLogger:
                                       payload=payload, occurred_at=occurred_at)
 
     def _append_run_event(self, run_id, *, event_key, kind, payload=None, occurred_at=None):
+        row = self._event_row(run_id, event_key=event_key, kind=kind, payload=payload, occurred_at=occurred_at)
+        result = self.request(
+            "POST",
+            "paper_events",
+            {"on_conflict": "owner_id,event_key", "select": EVENT_COLUMNS},
+            row,
+            prefer="resolution=ignore-duplicates,return=representation",
+        )
+        if result not in (None, []) and not (isinstance(result, list) and len(result) <= 1):
+            raise PaperRunLoggingError("response_invalid")
+        return True
+
+    def _event_row(self, run_id, *, event_key, kind, payload=None, occurred_at=None):
         if not isinstance(event_key, str) or not 1 <= len(event_key) <= 200:
             raise ValueError("A bounded event_key is required")
         if kind not in EVENT_KINDS:
@@ -469,7 +491,7 @@ class PaperRunLogger:
         now = _time(occurred_at or self.clock())
         received = _time(self.clock())
         event_id = str(uuid.uuid5(uuid.NAMESPACE_URL, self.owner + ":paper_event:" + event_key))
-        row = {
+        return {
             "id": event_id,
             "owner_id": self.owner,
             "run_id": run_id,
@@ -479,16 +501,6 @@ class PaperRunLogger:
             "kind": kind,
             "payload": safe,
         }
-        result = self.request(
-            "POST",
-            "paper_events",
-            {"on_conflict": "owner_id,event_key", "select": EVENT_COLUMNS},
-            row,
-            prefer="resolution=ignore-duplicates,return=representation",
-        )
-        if result not in (None, []) and not (isinstance(result, list) and len(result) <= 1):
-            raise PaperRunLoggingError("response_invalid")
-        return True
 
     def _require_run(self):
         if self.run_id is None or not self.run_key:
@@ -514,6 +526,20 @@ class PaperRunLogger:
         }
         key = event_key or ("signal:" + self.run_key + ":" + str(symbol) + ":" + _stamp(_time(occurred_at or self.clock())))
         return self.append_event(event_key=key, kind="signal_evaluated", payload=payload, occurred_at=occurred_at)
+
+    def log_candle_decisions(self, *, batch_id, offset, profile, decisions):
+        """Mirror individual journaled candles in one owner-bound write."""
+        self._require_run()
+        batch_id = _uuid(batch_id)
+        if not 1 <= len(decisions) <= 250 or type(offset) is not int or offset < 0:
+            raise ValueError("Invalid candle batch")
+        rows = [self._event_row(self.run_id, event_key=f"candle:{batch_id}:{offset + index}",
+                kind="signal_evaluated", payload={**decision, "strategy_version": profile, "mode": "paper"},
+                occurred_at=decision["bar_end"]) for index, decision in enumerate(decisions)]
+        result = self.request("POST", "paper_events", {"on_conflict": "owner_id,event_key"}, rows,
+                              prefer="resolution=ignore-duplicates,return=minimal")
+        if result not in (None, []):
+            raise PaperRunLoggingError("response_invalid")
 
     def log_blocker(self, reason, *, detail=None, event_key=None, occurred_at=None):
         self._require_run()

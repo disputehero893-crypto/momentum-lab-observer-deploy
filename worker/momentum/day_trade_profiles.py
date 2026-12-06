@@ -66,8 +66,11 @@ def hash_settings(profile: str, risk_overrides: dict | None, data_feed: str) -> 
         caps = ross.ross_caps(params, rc).public()
         universe = ["full_market_scanner"]
     elif profile == CANDLE_IEX:
-        params = candle.CandleIexV1Params()
+        params = candle.CandleIexV1Params(paper_exploration_enabled=getattr(rc, "paper_exploration_enabled", False))
         caps = candle.candle_caps(params, rc).public()
+        if params.paper_exploration_enabled:
+            caps.update({"paper_order_equity_fraction": str(rc.paper_order_equity_fraction),
+                         "available_broker_buying_power_required": True})
         universe = ["alpaca_movers_scanner"]
     else:
         raise ValueError("no day-trade profile selected")
@@ -77,7 +80,7 @@ def hash_settings(profile: str, risk_overrides: dict | None, data_feed: str) -> 
 
 
 def blockers(profile: str, *, watchlist: Iterable[str] = (), data_feed: str = "iex",
-             providers: Any = None) -> list[str]:
+             providers: Any = None, paper_exploration_enabled=False) -> list[str]:
     """Reasons a selected profile cannot place paper entries. Empty only when it truly can."""
     if not profile:
         return []
@@ -95,7 +98,8 @@ def blockers(profile: str, *, watchlist: Iterable[str] = (), data_feed: str = "i
     elif profile == ROSS_CAMERON:
         reasons.extend(ross.provider_blockers(providers, data_feed))
     elif profile == CANDLE_IEX:
-        reasons.extend(candle.provider_blockers(providers, data_feed))
+        reasons.extend(candle.provider_blockers(providers, data_feed,
+                                              paper_exploration_enabled=paper_exploration_enabled))
     return reasons
 
 
@@ -117,6 +121,7 @@ def report(profile: str, *, watchlist: Iterable[str] = (), data_feed: str = "iex
     if not profile:
         return {"selected": None, "available": list(PROFILE_IDS), "active": False,
                 "default_strategy_unchanged": True}
-    why = blockers(profile, watchlist=watchlist, data_feed=data_feed, providers=providers)
+    why = blockers(profile, watchlist=watchlist, data_feed=data_feed, providers=providers,
+                   paper_exploration_enabled=getattr(_risk(risk_overrides), "paper_exploration_enabled", False))
     return {"selected": profile, "available": list(PROFILE_IDS), "active": not why, "blockers": why,
             "hash_settings": hash_settings(profile, risk_overrides, data_feed)}

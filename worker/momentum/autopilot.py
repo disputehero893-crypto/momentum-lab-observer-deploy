@@ -318,7 +318,7 @@ class PaperAutopilot:
                 "state": state, "command_event_id": command_event_id,
                 "completed_at": self.clock().isoformat(), "reconciled": outcome.get("reconciled") is True,
                 "execution_enabled": bool(authorization and not self.config.paper_blockers()),
-                "entries_enabled": bool(activated and not stopped and not errors and
+                "entries_enabled": bool(activated and self.config.large_cap_entries_enabled and not stopped and not errors and
                                         not self.config.paper_blockers() and outcome.get("reconciled") is True),
                 "positions_confirmed_flat": outcome.get("positions_confirmed_flat") is True,
                 "blockers": blockers, "session": outcome}

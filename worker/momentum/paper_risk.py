@@ -23,6 +23,11 @@ CRYPTO_PAPER_PAIRS = frozenset({"BTC/USD", "ETH/USD", "SOL/USD"})
 _FOREX_PAIR = re.compile(r"^[A-Z]{3}[_/][A-Z]{3}$")
 
 
+def is_crypto_pair(symbol):
+    from .crypto_discovery import is_usd_crypto_pair
+    return is_usd_crypto_pair(symbol)
+
+
 @dataclass(frozen=True)
 class RiskLimits:
     max_order_notional: Decimal = Decimal("100")
@@ -32,6 +37,8 @@ class RiskLimits:
     # Stale IEX quotes older than this fail closed (milliseconds).
     max_feed_age_ms: int = 2000
     feed: str = DEFAULT_FEED
+    paper_exploration_enabled: bool = False
+    ranked_crypto_pair: str | None = None
 
 
 @dataclass(frozen=True)
@@ -62,14 +69,18 @@ def limits_for_risk(risk_cfg, *, feed: str) -> RiskLimits:
     Notional, daily loss, and quote age come from the worker RiskConfig.
     The feed selects which venue the screen will allow. Equity uses ``iex``.
     """
-    notional = Decimal(risk_cfg.max_notional)
+    configured_notional = Decimal(risk_cfg.max_notional)
+    hard_caps = feed in {DEFAULT_FEED, CRYPTO_PAPER_FEED}
+    notional = min(Decimal("1000"), configured_notional) if hard_caps else configured_notional
     return RiskLimits(
         max_order_notional=notional,
         max_total_exposure=min(Decimal("1000"), notional),
-        max_daily_loss=Decimal(risk_cfg.max_daily_loss),
-        max_open_positions=3,
+        max_daily_loss=(min(Decimal("75"), Decimal(risk_cfg.max_daily_loss)) if hard_caps
+                        else Decimal(risk_cfg.max_daily_loss)),
+        max_open_positions=1 if feed == DEFAULT_FEED else 3,
         max_feed_age_ms=int(Decimal(risk_cfg.max_quote_age_seconds) * 1000),
         feed=feed,
+        paper_exploration_enabled=getattr(risk_cfg, "paper_exploration_enabled", False),
     )
 
 
@@ -81,9 +92,13 @@ def check_paper_intent(
     """Screen entries only; never use this function to block protective exits."""
     symbol = getattr(intent, "symbol", "")
     normalized = symbol.strip().upper() if isinstance(symbol, str) else ""
-    is_crypto = normalized in CRYPTO_PAPER_PAIRS
-    is_forex = (not is_crypto) and isinstance(symbol, str) and _FOREX_PAIR.fullmatch(normalized) is not None
     feed = getattr(limits, "feed", DEFAULT_FEED)
+    exploration = getattr(limits, "paper_exploration_enabled", False)
+    if type(exploration) is not bool:
+        return False, "invalid_numeric_state"
+    is_crypto = normalized in CRYPTO_PAPER_PAIRS or (
+        feed == CRYPTO_PAPER_FEED and normalized == limits.ranked_crypto_pair and is_crypto_pair(normalized))
+    is_forex = (not is_crypto) and isinstance(symbol, str) and _FOREX_PAIR.fullmatch(normalized) is not None
     if is_crypto:
         if feed != CRYPTO_PAPER_FEED:
             return False, "non_paper_crypto_feed_rejected"
@@ -143,9 +158,12 @@ def check_paper_intent(
         or state.feed_age_ms > limits.max_feed_age_ms
     ):
         return False, "stale_or_invalid_feed"
-    if state.realized_daily_pnl <= -limits.max_daily_loss:
+    hard_caps = feed in {DEFAULT_FEED, CRYPTO_PAPER_FEED}
+    daily_cap = min(Decimal("75"), limits.max_daily_loss) if hard_caps else limits.max_daily_loss
+    if state.realized_daily_pnl <= -daily_cap:
         return False, "daily_loss_limit"
-    if state.open_positions >= limits.max_open_positions:
+    position_cap = min(limits.max_open_positions, 1 if feed == DEFAULT_FEED else 3) if hard_caps else limits.max_open_positions
+    if state.open_positions >= position_cap:
         return False, "position_limit"
     try:
         notional = intent.quantity * intent.price
@@ -154,6 +172,7 @@ def check_paper_intent(
         return False, "invalid_numeric_state"
     if not notional.is_finite() or not projected.is_finite():
         return False, "invalid_numeric_state"
-    if notional > limits.max_order_notional or projected > limits.max_total_exposure:
+    if (notional > limits.max_order_notional or projected > limits.max_total_exposure
+            or (hard_caps and projected > Decimal("1000"))):
         return False, "exposure_limit"
     return True, "approved_for_paper_only"

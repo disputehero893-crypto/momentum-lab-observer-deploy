@@ -69,6 +69,28 @@ def _sequence(batch):
     return [(row.source_id, row.source_fingerprint) for row in batch.observations]
 
 
+def _scan_reasons(batch, *, account_id, bounds):
+    reasons = []
+    coverage = batch.coverage
+    if coverage.get("environment") != "paper":
+        reasons.append("certification_requires_paper_environment")
+    if coverage.get("account_id") != account_id:
+        reasons.append("certification_account_mismatch")
+    if coverage.get("activity_pages_exhausted") is not True or coverage.get("terminal_observation") not in {
+            "empty_page_after_exclusive_id_cursor", "empty_first_page"}:
+        reasons.append("activity_page_end_unverified")
+    if (coverage.get("window_start"), coverage.get("window_end")) != (bounds["after"], bounds["until"]):
+        reasons.append("activity_window_bounds_mismatch")
+    if coverage.get("blockers"):
+        reasons.append("activity_import_has_blockers")
+    if any(row.kind in {"unsupported", "correction"} for row in batch.observations):
+        reasons.append("activity_requires_review")
+    if coverage.get("segregated_non_equity_count", 0) != sum(
+            row.kind == SEGREGATED_KIND for row in batch.observations):
+        reasons.append("segregation_count_mismatch")
+    return reasons
+
+
 def _equity_net(records, opening_lots):
     net = {}
     for lot in opening_lots:
@@ -90,8 +112,9 @@ def _broker_equity(positions):
         if not isinstance(row, dict):
             return None, ["broker_positions_unreadable"]
         symbol, asset_class = row.get("symbol"), row.get("asset_class", "us_equity")
-        if asset_class == "crypto" or crypto_paper_pair(symbol) is not None:
-            if crypto_paper_pair(symbol) is None:
+        pair = crypto_paper_pair(symbol, asset_class=row.get("asset_class"))
+        if asset_class == "crypto" or pair is not None:
+            if ((asset_class != "crypto" and "asset_class" in row) or pair is None):
                 reasons.append("unreviewed_non_equity_position")
             continue
         if asset_class != "us_equity" or not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol):
@@ -118,31 +141,19 @@ def certify_import(provider, batch, *, account_id, after, until, opening_lots=No
     ledger separately keeps ``opening_inventory_unproven`` in that case).
     """
     reasons = []
-    coverage = batch.coverage if isinstance(getattr(batch, "coverage", None), dict) else {}
     segregated = sum(1 for row in getattr(batch, "observations", ()) if row.kind == SEGREGATED_KIND)
     rescan_matched = positions_matched = False
     try:
-        if coverage.get("environment") != "paper":
-            reasons.append("certification_requires_paper_environment")
-        if coverage.get("account_id") != account_id:
-            reasons.append("certification_account_mismatch")
-        if coverage.get("activity_pages_exhausted") is not True or coverage.get("terminal_observation") not in {
-                "empty_page_after_exclusive_id_cursor", "empty_first_page"}:
-            reasons.append("activity_page_end_unverified")
         bounds = activity_request_params(after=after, until=until)
-        if (coverage.get("window_start"), coverage.get("window_end")) != (bounds["after"], bounds["until"]):
-            reasons.append("activity_window_bounds_mismatch")
-        if coverage.get("blockers"):
-            reasons.append("activity_import_has_blockers")
-        if any(row.kind in {"unsupported", "correction"} for row in batch.observations):
-            reasons.append("activity_requires_review")
-        if coverage.get("segregated_non_equity_count", 0) != segregated:
-            reasons.append("segregation_count_mismatch")
+        reasons.extend(_scan_reasons(batch, account_id=account_id, bounds=bounds))
         if not reasons:
             positions = provider.positions()
             rescan = fetch(provider, account_id=account_id, after=after, until=until)
-            rescan_matched = _sequence(rescan) == _sequence(batch) and not rescan.coverage.get("blockers")
-            if not rescan_matched:
+            rescan_reasons = _scan_reasons(rescan, account_id=account_id, bounds=bounds)
+            reasons.extend("rescan_" + reason for reason in rescan_reasons)
+            identical = _sequence(rescan) == _sequence(batch)
+            rescan_matched = identical and not rescan_reasons
+            if not identical:
                 reasons.append("activity_rescan_mismatch")
             broker, position_reasons = _broker_equity(positions)
             reasons.extend(position_reasons)

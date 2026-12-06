@@ -262,3 +262,10 @@ HTTP tests use actual parsed HTTP requests with in-memory sockets because this e
 - [Render Blueprint Reference](https://render.com/docs/blueprint-spec), [Monorepo Support](https://render.com/docs/monorepo-support) and [Compute Plan Naming Update](https://render.com/docs/compute-plans-update) — current deployment fields and plan ID.
 - [Python official container images](https://hub.docker.com/_/python) — versioned base-image tag.
 
+# Paper exploration and Gemini learning
+
+See [PAPER_EXPLORATION.md](PAPER_EXPLORATION.md) for the paper-only exploration
+profile, the complete broker-supported USD crypto universe, shared confirmed-fill
+learning for stocks and crypto, activation settings and verification procedure.
+The historical deployment notes below are not a receipt for this change.
+

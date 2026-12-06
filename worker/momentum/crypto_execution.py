@@ -22,6 +22,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
 from .config import PAPER_API_HOST
+from .crypto_costs import net_stop_bid, planned_unit_loss, round_qty_down
+from .crypto_inventory import SELL_REVIEW_STATUSES, recovered_inventory
+from .crypto_paper_strategy import PROTECTIVE_REASONS
 from .journal import IdempotencyConflict
 from .paper_risk import (
     CRYPTO_PAPER_FEED, CRYPTO_PAPER_PAIRS, PaperIntent, RiskLimits, RiskState,
@@ -38,8 +41,10 @@ _PUBLIC_ORDER_KEYS = (
     "id", "client_order_id", "symbol", "qty", "side", "type",
     "time_in_force", "limit_price", "status", "asset_class",
     "filled_qty", "filled_avg_price",
+    "filled_at", "submitted_at", "updated_at",
 )
 _LOOKUP_PATH = ORDER_PATH + ":by_client_order_id?client_order_id="
+_ASSET_READ = re.compile(r"/v2/(?:positions|assets)/[A-Z0-9]{1,32}USD\Z")
 
 
 class CryptoPaperError(RuntimeError):
@@ -117,7 +122,7 @@ def paper_order_url():
     return url
 
 
-def _positive_decimal(value, code):
+def _positive_decimal(value, code, *, precision=9):
     if isinstance(value, bool) or value is None or isinstance(value, float):
         raise CryptoPaperError(code)
     try:
@@ -126,7 +131,7 @@ def _positive_decimal(value, code):
         raise CryptoPaperError(code) from None
     exponent = number.as_tuple().exponent
     if (not number.is_finite() or number <= 0 or not isinstance(exponent, int)
-            or exponent < -9 or number > Decimal("1000000")):
+            or exponent < -precision or number > Decimal("1000000")):
         raise CryptoPaperError(code)
     return number
 
@@ -193,6 +198,10 @@ class CryptoPaperClient:
         self._transport = transport or self._http
         self._opener = build_opener(_NoRedirect())
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        # Supplied by the loop from the broker-discovered universe and held book.
+        self.allowed_pairs = None
+        self.entry_pairs = None
+        self.asset_metadata = None
 
     def __repr__(self):
         present = bool(getattr(self.config, "api_key", "") and getattr(self.config, "api_secret", ""))
@@ -229,8 +238,11 @@ class CryptoPaperClient:
         if method == "POST":
             assert_paper_crypto_order_url(url)
         elif method == "GET":
-            origin = paper_order_url().removesuffix(ORDER_PATH) + _LOOKUP_PATH
-            if not url.startswith(origin) or not CLIENT_ID.fullmatch(url[len(origin):]):
+            base = paper_order_url().removesuffix(ORDER_PATH)
+            origin = base + _LOOKUP_PATH
+            if url != base + "/v2/account" and not (
+                    url.startswith(base) and _ASSET_READ.fullmatch(url[len(base):])) and (
+                    not url.startswith(origin) or not CLIENT_ID.fullmatch(url[len(origin):])):
                 raise CryptoPaperHostError("crypto_order_host_refused")
         else:
             raise CryptoPaperError("crypto_order_method_refused")
@@ -275,6 +287,127 @@ class CryptoPaperClient:
         origin = paper_order_url().removesuffix(ORDER_PATH)
         return self._request("GET", origin + _LOOKUP_PATH + client_id)
 
+    def _asset_get(self, kind, symbol, *, allow_missing=False):
+        from .crypto_discovery import is_usd_crypto_pair
+
+        if kind not in {"positions", "assets"} or not is_usd_crypto_pair(symbol):
+            raise CryptoPaperError("crypto_broker_symbol_unverified")
+        self._execution_ready()
+        path = "/v2/" + kind + "/" + symbol.replace("/", "")
+        origin = paper_order_url().removesuffix(ORDER_PATH)
+        if origin != PAPER_ORIGIN or not _ASSET_READ.fullmatch(path):
+            raise CryptoPaperHostError("crypto_order_host_refused")
+        try:
+            data = self._transport("GET", origin + path, self._headers(), None)
+        except HTTPError as exc:
+            if allow_missing and exc.code == 404:
+                exc.close()
+                return None
+            detail = _broker_error_detail(exc)
+            raise CryptoPaperError("crypto_broker_" + kind + "_unavailable", detail=detail) from None
+        except (OSError, ValueError, TypeError, RuntimeError):
+            raise CryptoPaperError("crypto_broker_" + kind + "_unavailable") from None
+        if (not isinstance(data, dict) or data.get("asset_class", data.get("class")) != "crypto"
+                or not isinstance(data.get("symbol"), str)
+                or data["symbol"].replace("/", "") != symbol.replace("/", "")):
+            raise CryptoPaperError("crypto_broker_" + kind + "_identity_unverified")
+        return data
+
+    def position(self, symbol, *, require_available=True):
+        """Read a paper crypto position and distinguish HTTP 404 from unknown state."""
+        result = self._asset_get("positions", symbol, allow_missing=True)
+        if result is None:
+            return None
+        try:
+            qty = Decimal(str(result["qty"]))
+            available = Decimal(str(result["qty_available"])) if require_available else qty
+            if (not qty.is_finite() or not available.is_finite() or not 0 <= available <= qty
+                    or result.get("side", "long") != "long"):
+                raise ValueError
+        except (ArithmeticError, TypeError, ValueError, KeyError):
+            raise CryptoPaperError("crypto_broker_quantity_unverified") from None
+        return {"qty": qty, "qty_available": available}
+
+    def quantity_rules(self, symbol):
+        """Use the shared catalog when available; read immutable asset rules for old holdings."""
+        metadata = self.asset_metadata(symbol) if callable(self.asset_metadata) else None
+        if not isinstance(metadata, dict) or any(metadata.get(key) is None for key in (
+                "min_order_size", "min_trade_increment")):
+            metadata = self._asset_get("assets", symbol)
+        if metadata.get("tradable") is False:
+            raise CryptoPaperError("crypto_asset_not_tradable")
+        return (_positive_decimal(metadata.get("min_order_size"), "crypto_minimum_unverified"),
+                _positive_decimal(metadata.get("min_trade_increment"), "crypto_increment_unverified"))
+
+    def _executable_sell(self, payload, qty, *, reserve=Decimal(0)):
+        symbol = payload["symbol"]
+        held = self.position(symbol)
+        if held is None:
+            raise CryptoPaperError("crypto_exit_broker_position_missing")
+        minimum, step = self.quantity_rules(symbol)
+        available = max(Decimal(0), held["qty_available"] - reserve)
+        total = max(Decimal(0), held["qty"] - reserve)
+        limit = round_qty_down(min(qty, available), step)
+        if limit < minimum:
+            # A temporary reservation is not a proven dust balance.
+            if round_qty_down(min(qty, total), step) >= minimum or (reserve > 0 and qty >= minimum):
+                raise CryptoPaperError("crypto_exit_balance_reserved")
+            raise CryptoPaperError("crypto_exit_dust", detail={
+                "broker_qty": _decimal_string(held["qty"]),
+                "broker_qty_available": _decimal_string(held["qty_available"]),
+                "min_order_size": _decimal_string(minimum), "min_trade_increment": _decimal_string(step),
+            })
+        payload["qty"] = _decimal_string(limit)
+        return limit
+
+    def _exit_only_position_cap(self, journal, symbol, qty):
+        """A halted permit cannot authorize trades against a different paper account or lot."""
+        try:
+            binding = journal.event_by_key("observation:account-binding")["payload"]
+            origin = paper_order_url().removesuffix(ORDER_PATH)
+            account = self._transport("GET", origin + "/v2/account", self._headers(), None)
+            if account.get("id") != binding["account_id"] or binding["environment"] != "paper":
+                raise ValueError
+            for event in reversed(journal.events(event_type="crypto_paper_position")):
+                position = event.get("payload") or {}
+                if position.get("pair") == symbol:
+                    held = _positive_decimal(position.get("qty"), "crypto_exit_journal_position_unverified",
+                                             precision=18)
+                    return min(qty, held)
+        except CryptoPaperError:
+            raise
+        except (KeyError, TypeError, ValueError, OSError, AttributeError):
+            raise CryptoPaperError("crypto_exit_paper_account_unverified") from None
+        raise CryptoPaperError("crypto_exit_journal_position_unverified")
+
+    def account(self):
+        """Authoritative paper equity and crypto cash buying power; GET only."""
+        self._execution_ready()
+        url = paper_order_url().removesuffix(ORDER_PATH) + "/v2/account"
+        if url != PAPER_ORIGIN + "/v2/account":
+            raise CryptoPaperHostError("crypto_order_host_refused")
+        try:
+            account = self._transport("GET", url, self._headers(), None)
+            if not isinstance(account, dict):
+                raise ValueError("invalid account")
+            if (account.get("currency", "USD") != "USD"
+                    or account.get("status", "ACTIVE") != "ACTIVE"
+                    or any(account.get(key) is True for key in (
+                        "trading_blocked", "account_blocked", "trade_suspended_by_user"))):
+                raise ValueError("paper account cannot trade")
+            equity = _positive_decimal(account.get("equity"), "invalid_crypto_account_equity")
+            balances = [Decimal(str(account.get("buying_power")))]
+            for key in ("non_marginable_buying_power", "cash"):
+                if account.get(key) is not None:
+                    balances.append(Decimal(str(account[key])))
+            if any(not value.is_finite() or value < 0 for value in balances):
+                raise ValueError("invalid paper buying power")
+            return {"equity": equity, "buying_power": min(balances)}
+        except CryptoPaperError:
+            raise
+        except (HTTPError, URLError, OSError, ValueError, TypeError, ArithmeticError):
+            raise CryptoPaperError("crypto_paper_account_unavailable") from None
+
     def _observed_at(self):
         now = self.clock()
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
@@ -287,15 +420,29 @@ class CryptoPaperClient:
         if order.get("extended_hours") not in (None, False):
             raise CryptoPaperError("crypto_orders_do_not_use_extended_hours")
         symbol = str(order.get("symbol") or "").strip().upper()
-        if symbol not in CRYPTO_PAPER_PAIRS:
-            raise CryptoPaperError("crypto_symbol_not_approved")
-        watchlist = tuple(getattr(self.config, "crypto_watchlist", ()) or ())
-        if symbol not in watchlist:
-            raise CryptoPaperError("crypto_symbol_not_in_watchlist")
         side = str(order.get("side") or "").strip().lower()
         if side not in {"buy", "sell"}:
             raise CryptoPaperError("invalid_crypto_side")
-        qty = _positive_decimal(order.get("qty"), "invalid_crypto_qty")
+        from .crypto_discovery import is_usd_crypto_pair
+
+        catalog = getattr(self.config, "crypto_uses_catalog", False)
+        configured = tuple(getattr(self.config, "crypto_watchlist", ()) or ())
+        roster = self.allowed_pairs if side == "sell" else self.entry_pairs
+        watchlist = tuple(roster()) if callable(roster) else configured
+        if not is_usd_crypto_pair(symbol) or (side == "buy" and not catalog and symbol not in CRYPTO_PAPER_PAIRS):
+            raise CryptoPaperError("crypto_symbol_not_approved")
+        if symbol not in watchlist:
+            raise CryptoPaperError("crypto_symbol_not_in_watchlist")
+        qty = _positive_decimal(order.get("qty"), "invalid_crypto_qty", precision=18 if side == "sell" else 9)
+        if catalog and side == "buy":
+            metadata = self.asset_metadata(symbol) if callable(self.asset_metadata) else None
+            if not isinstance(metadata, dict):
+                raise CryptoPaperError("crypto_asset_not_available")
+            minimum, step = metadata.get("min_order_size"), metadata.get("min_trade_increment")
+            if minimum is not None and qty < Decimal(str(minimum)):
+                raise CryptoPaperError("below_min_order_size")
+            if step is not None and qty % Decimal(str(step)):
+                raise CryptoPaperError("invalid_crypto_qty_increment")
         order_type = str(order.get("type") or "limit").strip().lower()
         tif = str(order.get("time_in_force") or "").strip().lower()
         if order_type == "market":
@@ -335,51 +482,77 @@ class CryptoPaperClient:
         except (TypeError, ValueError, ArithmeticError):
             raise CryptoPaperError("paper_risk_rejected:invalid_numeric_state") from None
 
-    def _tighten(self, limits, risk_cfg):
+    def _tighten(self, limits, risk_cfg, symbol):
         limits = limits or RiskLimits(feed=CRYPTO_PAPER_FEED)
         if getattr(limits, "feed", None) != CRYPTO_PAPER_FEED:
             raise CryptoPaperError("crypto_orders_require_paper_crypto_feed")
         try:
             return RiskLimits(
-                max_order_notional=min(Decimal(limits.max_order_notional), risk_cfg.max_notional),
-                max_total_exposure=Decimal(limits.max_total_exposure),
-                max_daily_loss=min(Decimal(limits.max_daily_loss), risk_cfg.max_daily_loss),
-                max_open_positions=limits.max_open_positions,
+                max_order_notional=min(Decimal(limits.max_order_notional), risk_cfg.max_notional, Decimal("1000")),
+                max_total_exposure=min(Decimal(limits.max_total_exposure), risk_cfg.max_notional, Decimal("1000")),
+                max_daily_loss=min(Decimal(limits.max_daily_loss), risk_cfg.max_daily_loss, Decimal("75")),
+                max_open_positions=min(limits.max_open_positions, 3),
                 max_feed_age_ms=limits.max_feed_age_ms,
                 feed=CRYPTO_PAPER_FEED,
+                ranked_crypto_pair=symbol if getattr(self.config, "crypto_uses_catalog", False) else None,
             )
         except (InvalidOperation, TypeError, ValueError, ArithmeticError):
             raise CryptoPaperError("paper_risk_rejected:invalid_numeric_state") from None
 
-    def _pre_kill(self, risk_state, risk_manager, journal):
-        if not isinstance(risk_state, RiskState) or risk_state.kill_switch is not False:
+    def _pre_kill(self, risk_state, risk_manager, journal, *, protective=False):
+        from .resume import crypto_exits_permitted
+
+        exit_authority = protective and crypto_exits_permitted(journal)
+        if not isinstance(risk_state, RiskState) or (risk_state.kill_switch is not False and not exit_authority):
             raise CryptoPaperError("paper_risk_rejected:kill_switch_or_invalid_state")
         if risk_manager is not None and getattr(risk_manager, "locked", None) is not False:
             raise CryptoPaperError("paper_risk_rejected:kill_switch_or_invalid_state")
-        if _journal_halted(journal):
+        if _journal_halted(journal) and not exit_authority:
             raise CryptoPaperError("paper_risk_rejected:kill_switch_or_invalid_state")
+
+    def _check_current_quote(self, context):
+        stamp = (context or {}).get("quote_at")
+        if stamp is None:  # Low-level caller supplied a risk-screened quote age.
+            return
+        try:
+            source_at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            now = self.clock()
+            if source_at.utcoffset() is None or now.utcoffset() is None or not (
+                    0 <= (now - source_at).total_seconds() <= self.config.crypto_max_quote_age_seconds):
+                raise ValueError
+        except (AttributeError, TypeError, ValueError):
+            raise CryptoPaperError("stale_quote") from None
 
     def _enforce(self, payload, price, qty, stop_price, risk_state, limits, risk_manager, journal):
         self._pre_kill(risk_state, risk_manager, journal)
         risk_cfg = self._risk_config()
-        if qty > Decimal(risk_cfg.max_shares):
+        catalog = getattr(self.config, "crypto_uses_catalog", False)
+        if catalog:
+            account = self.account()
+            if qty * price > account["buying_power"]:
+                raise CryptoPaperError("paper_risk_rejected:buying_power")
+        if not catalog and qty > Decimal(risk_cfg.max_shares):
             raise CryptoPaperError("paper_risk_rejected:max_shares")
-        if stop_price is not None:
-            per_unit = abs(price - stop_price)
-            if per_unit <= 0 or qty * per_unit > risk_cfg.per_trade_risk:
-                raise CryptoPaperError("paper_risk_rejected:per_trade_risk")
         screen = PaperIntent(payload["symbol"], qty, price, payload["client_order_id"])
-        approved, reason = check_paper_intent(screen, risk_state, self._tighten(limits, risk_cfg))
+        limits = self._tighten(limits, risk_cfg, payload["symbol"])
+        approved, reason = check_paper_intent(screen, risk_state, limits)
         if not approved:
             raise CryptoPaperError("paper_risk_rejected:" + reason)
+        if payload["side"] == "buy":
+            stop = stop_price or net_stop_bid(price)
+            budget = min(risk_cfg.per_trade_risk, Decimal("25"),
+                         limits.max_daily_loss + min(risk_state.realized_daily_pnl, Decimal(0)))
+            per_unit = planned_unit_loss(price, stop)
+            if not 0 < stop < price or per_unit <= 0 or qty * per_unit > budget:
+                raise CryptoPaperError("paper_risk_rejected:per_trade_risk")
 
     def submit_order(self, order=None, *, risk_state, limits=None, journal=None,
                      run_id="crypto-paper", risk_manager=None, protective=False, context=None):
         """Place one paper crypto order. The URL is not caller-selectable.
 
         `protective=True` is a sell of a position this loop already holds. It
-        still requires the paper lock, the paper host, and a clear kill switch.
-        The entry notional screen is not applied to that sell.
+        requires the paper lock, the paper host and either a clear kill switch
+        or the account-bound permit for a recognized protective reduction.
         """
         return self.submit_to(
             paper_order_url(), order, risk_state=risk_state, limits=limits, journal=journal,
@@ -394,12 +567,22 @@ class CryptoPaperClient:
             raise CryptoPaperHostError("crypto_order_host_refused")
         self._execution_ready()
         payload, price, qty, stop_price = self._build(order)
+        restriction = recovered_inventory(journal).get(payload["symbol"])
+        permitted_exit = protective and (context or {}).get("reason") in PROTECTIVE_REASONS
+        halted_at_sell = False
         if protective:
             if payload.get("side") != "sell":
                 raise CryptoPaperError("protective_exit_must_be_a_sell")
-            self._pre_kill(risk_state, risk_manager, journal)
+            self._pre_kill(risk_state, risk_manager, journal, protective=permitted_exit)
         else:
             self._enforce(payload, price, qty, stop_price, risk_state, limits, risk_manager, journal)
+        if restriction is not None and (payload["side"] == "buy" or restriction[0] in SELL_REVIEW_STATUSES):
+            raise CryptoPaperError("crypto_inventory_review_required")
+        if payload["side"] == "sell":
+            halted_at_sell = _journal_halted(journal)
+            if permitted_exit and halted_at_sell:
+                qty = self._exit_only_position_cap(journal, payload["symbol"], qty)
+            self._executable_sell(payload, qty, reserve=restriction[1] if restriction is not None else Decimal(0))
         if journal is not None:
             client_id = payload["client_order_id"]
             key = "crypto-paper-request:" + client_id
@@ -416,16 +599,23 @@ class CryptoPaperClient:
             except IdempotencyConflict:
                 raise CryptoPaperError("crypto_order_reconciliation_required", outcome="uncertain") from None
         try:
-            self._pre_kill(risk_state, risk_manager, journal)
-        except CryptoPaperError:
+            self._pre_kill(risk_state, risk_manager, journal, protective=permitted_exit)
+            if permitted_exit and not halted_at_sell and _journal_halted(journal):
+                qty = Decimal(payload["qty"])
+                if qty > self._exit_only_position_cap(journal, payload["symbol"], qty):
+                    raise CryptoPaperError("crypto_exit_journal_position_unverified")
+            self._check_current_quote(context)
+        except CryptoPaperError as exc:
             if journal is not None:
                 journal.append(run_id, "crypto_paper_order_not_sent", {
-                    "client_order_id": payload["client_order_id"], "reason": "kill_switch",
+                    "client_order_id": payload["client_order_id"],
+                    "reason": "stale_quote" if str(exc) == "stale_quote" else "kill_switch",
                 }, key="crypto-paper-not-sent:" + payload["client_order_id"])
             raise
         try:
             public = self._request("POST", url, payload)
         except CryptoPaperError as exc:
+            exc.order_request = dict(payload)
             if journal is not None:
                 status = "rejected" if exc.outcome == "rejected" else "uncertain"
                 journal.append(run_id, "crypto_paper_order_" + status, {

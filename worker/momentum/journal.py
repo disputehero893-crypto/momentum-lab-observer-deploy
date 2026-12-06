@@ -193,20 +193,38 @@ class Journal:
     def append(self, run_id, event_type, payload, *, key, timestamp=None):
         if self._readonly:
             raise sqlite3.OperationalError("journal_read_only")
-        encoded = canonical_json(payload)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            old = db.execute("SELECT * FROM events WHERE idempotency_key=?", (key,)).fetchone()
-            if old:
-                if old["run_id"] != run_id or old["event_type"] != event_type or old["payload"] != encoded:
-                    raise IdempotencyConflict(f"Conflicting event for idempotency key {key}")
-                return self._event(old)
-            stamp = timestamp or utc_now()
-            db.execute(
-                "INSERT INTO events(event_id,idempotency_key,run_id,event_type,timestamp,recorded_at,payload) VALUES(?,?,?,?,?,?,?)",
-                (str(uuid.uuid5(uuid.NAMESPACE_URL, "momentum-lab:" + key)), key, run_id, event_type, stamp, utc_now(), encoded),
-            )
-            return self._event(db.execute("SELECT * FROM events WHERE idempotency_key=?", (key,)).fetchone())
+            return self._append_event(db, run_id, event_type, payload, key, timestamp or utc_now())
+
+    def _append_event(self, db, run_id, event_type, payload, key, stamp):
+        encoded = canonical_json(payload)
+        old = db.execute("SELECT * FROM events WHERE idempotency_key=?", (key,)).fetchone()
+        if old:
+            if old["run_id"] != run_id or old["event_type"] != event_type or old["payload"] != encoded:
+                raise IdempotencyConflict(f"Conflicting event for idempotency key {key}")
+            return self._event(old)
+        db.execute(
+            "INSERT INTO events(event_id,idempotency_key,run_id,event_type,timestamp,recorded_at,payload) VALUES(?,?,?,?,?,?,?)",
+            (str(uuid.uuid5(uuid.NAMESPACE_URL, "momentum-lab:" + key)), key, run_id, event_type, stamp, utc_now(), encoded),
+        )
+        return self._event(db.execute("SELECT * FROM events WHERE idempotency_key=?", (key,)).fetchone())
+
+    def append_while_halted(self, events, *, halt_id, timestamp):
+        """Commit a recovery plan and its report atomically under the observed latch."""
+        if self._readonly:
+            raise sqlite3.OperationalError("journal_read_only")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            halt = self._event(db.execute(
+                "SELECT * FROM events WHERE run_id='control' AND event_type='kill_switch_changed' ORDER BY seq DESC LIMIT 1"
+            ).fetchone())
+            if (not halt or halt["event_id"] != halt_id or halt["payload"].get("enabled") is not True
+                    or halt["payload"].get("flatten_requested") is not False):
+                return False
+            for run_id, kind, payload, key in events:
+                self._append_event(db, run_id, kind, payload, key, timestamp)
+            return True
 
     def _is_full_volume_error(self, exc):
         """Classify only storage exhaustion during startup; preserve other failures."""

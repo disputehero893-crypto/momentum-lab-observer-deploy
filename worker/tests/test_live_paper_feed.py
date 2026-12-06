@@ -2,6 +2,7 @@
 
 Offline only: fake quotes, fake order transport, fake Supabase logger.
 """
+from decimal import Decimal
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -87,6 +88,7 @@ class LoopDetailTests(unittest.TestCase):
             self.assertTrue(sell["pnl"].startswith("-"))
         # Detail is display-only: still exactly one buy and one sell.
         self.assertEqual([call["payload"]["side"] for call in transport.calls], ["buy", "sell"])
+        self.assertLess(Decimal(transport.calls[1]["payload"]["qty"]), Decimal(transport.calls[0]["payload"]["qty"]))
 
 
 class HookTests(unittest.TestCase):

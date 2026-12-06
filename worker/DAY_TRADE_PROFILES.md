@@ -8,7 +8,7 @@ reviewed config hash for today's configuration is unchanged.
 | --- | --- | --- | --- |
 | `large_cap_day_trade_v1` | The bot's v1 large-cap rules (ChatGPT chat "Day Trading Strategies Comparison", draft PR #14) | Free Alpaca IEX 1-minute bars | Off. Engine + tests only; not wired into the paper loop yet |
 | `ross_cameron_small_cap_v1` | Ross Cameron's public small-cap momentum rules (same chat, asked Nov 26 2026) | Share float, news catalysts, full-market gainers, SIP feed | Off **and hard-gated**: refuses to trade, no paid provider exists |
-| `small_cap_candle_patterns_iex_v1` | Ross's selection + risk rules, with candle patterns and IEX-relative volume (Derek, Nov 26 2026: no SIP, "watch candles for patterns") | Free IEX bars, Alpaca movers (+ news when available), FMP Starter float | Off. Engine, replay and tests only; not wired into the paper loop yet |
+| `small_cap_candle_patterns_iex_v1` | Ross's selection + risk rules, with candle patterns and IEX-relative volume (Derek, Nov 26 2026: no SIP, "watch candles for patterns") | Free IEX bars, Alpaca movers (+ news when available), reviewed public float facts or entitled FMP | Off by default. Available in `serve-paper` |
 
 Source files: `momentum/day_trade_core.py` (session clock, bars, VWAP/ATR,
 sizing, counters), `momentum/large_cap_day_trade_v1.py`,
@@ -182,7 +182,7 @@ full tape, so a SIP feed is still required before the profile can trade.
 Env names a future deployment would set (names only): `DAY_TRADE_DATA_PROVIDERS_ENABLED`,
 `FMP_API_KEY`, plus the existing `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` / `ALPACA_DATA_FEED`.
 
-## small_cap_candle_patterns_iex_v1 (free data: IEX + movers/news + FMP float)
+## small_cap_candle_patterns_iex_v1 (IEX, movers, news, and verified float)
 
 Derek did not approve the $99/mo SIP feed and asked to "see what we can do with
 what we have and by watching candles for patterns". Research and sources:
@@ -193,7 +193,7 @@ what we have and by watching candles for patterns". Research and sources:
   (engine), `momentum/candle_replay.py` (offline replay). Tests:
   `tests/test_candle_patterns.py`, `tests/test_small_cap_candle_patterns_iex_v1.py`,
   `tests/test_candle_replay.py`.
-* Gate: price $2-$20, verified FMP float < 20M, up >= 10%, and IEX pace RVOL >= 2x.
+* Gate: price $2-$20, verified share float < 20M, up >= 10%, and IEX pace RVOL >= 2x.
   Pace RVOL is the scanner's same-feed RVOL divided by the share of a normal day
   already traded. News is preferred (`catalyst_policy="require"` makes it mandatory).
 * Entry: one of bull flag, first pullback, micro pullback (1m), 5-minute
@@ -263,8 +263,8 @@ no news filter; modelled fills (no halts, partial fills or SSR). Read this as
   - It trades only symbols outside `WATCHLIST`, never crypto, and regular-session limit orders only (`extended_hours=false`).
   - Its orders use their own journal events (`day_trade_order_*`). Its own checks cover only its own symbols: owned positions against broker positions, and unowned open orders.
   - The large-cap session now leaves crypto rows and day-trade-owned rows out of its own position and open-order check. A truly unknown equity position still blocks it.
-- **Data.** `build_provider_set(env)` supplies FMP float, the Alpaca movers scanner and Alpaca news. Bars are IEX 1-minute bars from the paper client: a backfill from 09:30 ET for a new symbol, then a bounded 9-minute window each cycle, for at most 9 symbols.
-- **Missing providers.** A missing `DAY_TRADE_DATA_PROVIDERS_ENABLED`, `FMP_API_KEY` or Alpaca keys blocks only this session. The session reports `float_provider_missing` / `gainers_scanner_missing` in `/health` under `paper_execution.day_trade_session` and in `/ready`. These are not in `Config.paper_blockers()`, so large-cap and crypto orders are unaffected.
+- **Data.** The adapters supply reviewed public float facts or entitled FMP float, Alpaca movers, and Alpaca news. Bars are IEX 1-minute bars from the paper client, with a backfill from 09:30 ET for a new symbol and a bounded recent window afterwards.
+- **Missing providers.** The provider flag, Alpaca credentials, and at least one verified float source are required for this session. `/health` reports `float_provider_missing` or `gainers_scanner_missing` when appropriate. A candidate missing a usable share-float count is rejected as `float_unknown`. These provider gates apply only to the candle session.
 - **Risk.**
   - Engine caps are clamped to `RiskConfig`: $25 per trade, $75 per day, $1,000 notional, one position, 3-loss halt and 5 trades a day.
   - Every entry also goes through #8 `check_paper_intent`, with account-wide stock exposure and position count (large-cap included) and the shared realized-P&L ledger.
@@ -281,8 +281,11 @@ These env keys are in addition to the serve-paper/accounting ones:
 | --- | --- |
 | `DAY_TRADE_PROFILE` | `small_cap_candle_patterns_iex_v1` |
 | `DAY_TRADE_DATA_PROVIDERS_ENABLED` | `true` |
-| `FMP_API_KEY` | secret (FMP Starter key; never logged) |
+| `DAY_TRADE_FLOAT_FACTS_JSON` | Optional JSON array of reviewed public float facts. Supplies float without an FMP subscription. |
+| `FMP_API_KEY` | Optional existing entitled key for FMP float (never logged). Leave unset for the public-facts-only setup. |
 | `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` | already set (movers + news use the same paper keys) |
 | `PAPER_REVIEWED_CONFIG_HASH` | recompute with `Config.from_env().review_hash()` on the FINAL env |
 
-Selecting the profile changes the reviewed hash. The provider flag and keys do not. Offline, the hosted shape with Gemini `paper_execute`, `PAPER_TRADING_ENABLED=true` and the candle profile, with no accounting vars yet, gives `eca2da8213d57ab1c1605c91ce0814e706b71241f6475effe9bf33138fb75177`. Adding `ACCOUNTING_HISTORY_START` changes it again.
+Each public fact needs `symbol` (uppercase stock ticker), `float_shares` (positive whole-share count), `as_of` (timestamp with timezone for the point-in-time fact), and `source` (public HTTPS document URL without query parameters, credentials, or fragment). Supply the share count confirmed from the cited source and check corporate actions before review. Dollar public-float figures and total shares outstanding measure different things. The worker stores at most 100 facts, uses them for seven days from the evidence date, and rejects missing or future facts unless an entitled FMP adapter supplies a value. The worker never fetches the supplied source URL. Readiness exposes the fact count and scan status codes without exposing source URLs.
+
+Selecting the profile or editing its float facts changes the reviewed hash. Recompute against the final environment after verifying the facts. Provider credentials stay out of the review hash. For public-fact definitions, see the [SEC glossary](https://www.sec.gov/resources-small-businesses/glossary).

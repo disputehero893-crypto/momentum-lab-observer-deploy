@@ -49,6 +49,14 @@ def _optional_float(raw):
         return None
     return float(raw)
 
+def _crypto_entry_max_spread(raw):
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        return Decimal(raw)
+    except (ArithmeticError, TypeError, ValueError):
+        raise ConfigError("CRYPTO_ENTRY_MAX_SPREAD_BPS must be greater than 0 and at most 25") from None
+
 def flag(value, name):
     if value is None or value == "":
         return False
@@ -76,6 +84,10 @@ def _day_trade_profile(raw):
 class Config:
     mode: str = "demo"
     paper_enabled: bool = False
+    # Owner-authorized paper experiments: strategy restrictions become optional;
+    # execution remains on the fixed paper broker with real order accounting.
+    paper_exploration_enabled: bool = False
+    paper_order_equity_fraction: float = 0.05
     paper_reviewed_config_hash: str = ""
     api_key: str = field(default="", repr=False)
     api_secret: str = field(default="", repr=False)
@@ -85,9 +97,11 @@ class Config:
     crypto_watchlist: tuple = ()  # optional read-only spot crypto, never stock strategy inputs
     # Separate from observation. Default false leaves crypto watch-only.
     crypto_paper_execution_enabled: bool = False
+    crypto_universe_mode: str = "static"
     # Crypto-only quote freshness for the crypto paper loop (rule + AI paths).
     # Stocks and the candle session keep RiskConfig.max_quote_age_seconds.
     crypto_max_quote_age_seconds: float = 2.0
+    crypto_entry_max_spread_bps: Decimal | None = None
     # crypto_spot_momentum_v1 minimum rise across 4 quotes, as a percent
     # (0.5 means 0.50%). Crypto-only; default keeps today's 0.50% bar.
     crypto_momentum_min_rise_pct: float = 0.5
@@ -95,6 +109,9 @@ class Config:
     # StrategyConfig.max_quote_age_seconds (today's behavior). Quotes stay on
     # their own 2 s limit.
     stock_max_trade_age_seconds: float | None = None
+    # Operational pause for the reviewed stock watchlist lane, excluding the
+    # separately scoped day-trade scanner and crypto.
+    large_cap_entries_enabled: bool = True
     oanda_practice_api_token: str = field(default="", repr=False)
     oanda_practice_account_id: str = field(default="", repr=False)
     oanda_environment: str = ""
@@ -104,6 +121,9 @@ class Config:
     # Opt-in stock day-trade profile (DAY_TRADE_PROFILES.md). Empty = off: the
     # default strategy runs and the reviewed hash is unchanged.
     day_trade_profile: str = ""
+    day_trade_float_facts: tuple = field(default=(), repr=False)
+    day_trade_float_mode: str = "legacy"
+    sec_edgar_user_agent: str = field(default="", repr=False)
     db_path: str = "./data/momentum.sqlite3"
     export_dir: str = "./exports"
     metadata_path: str = "./symbol_metadata.json"
@@ -136,24 +156,63 @@ class Config:
     ai_paper_execute: dict = field(default_factory=dict)
 
     def __post_init__(self):
+        if self.day_trade_float_mode not in ("legacy", "sec_outstanding"):
+            raise ConfigError("DAY_TRADE_FLOAT_MODE must be legacy or sec_outstanding")
+        if self.day_trade_float_mode == "sec_outstanding":
+            from .sec_float import valid_sec_user_agent
+            if not valid_sec_user_agent(self.sec_edgar_user_agent):
+                raise ConfigError("SEC_EDGAR_USER_AGENT must identify the organization and email contact")
+            if self.day_trade_float_facts:
+                raise ConfigError("SEC shares policy and operator float facts cannot be combined")
         if self.mode not in {"demo", "paper"}:
             raise ConfigError("MOMENTUM_MODE must be demo or paper; live execution is not implemented")
+        if type(self.paper_exploration_enabled) is not bool:
+            raise ConfigError("PAPER_EXPLORATION_ENABLED must be true or false")
+        try:
+            allocation = Decimal(str(self.paper_order_equity_fraction))
+            if isinstance(self.paper_order_equity_fraction, bool) or not allocation.is_finite() or allocation <= 0:
+                raise ValueError
+        except (ValueError, TypeError, ArithmeticError) as exc:
+            raise ConfigError("PAPER_ORDER_EQUITY_FRACTION must be positive and finite") from exc
+        if self.paper_exploration_enabled:
+            object.__setattr__(self, "strategy_overrides", {
+                **self.strategy_overrides, "paper_exploration_enabled": True})
+            object.__setattr__(self, "risk_overrides", {
+                **self.risk_overrides, "paper_exploration_enabled": True,
+                "paper_order_equity_fraction": str(allocation)})
+        if self.day_trade_float_facts != ():
+            from .day_trade_data import MAX_VERIFIED_FLOAT_FACTS, VerifiedFloatFact
+            facts = self.day_trade_float_facts
+            if (not isinstance(facts, tuple) or len(facts) > MAX_VERIFIED_FLOAT_FACTS
+                    or any(type(fact) is not VerifiedFloatFact for fact in facts)
+                    or len({fact.symbol for fact in facts}) != len(facts)):
+                raise ConfigError("DAY_TRADE_FLOAT_FACTS_JSON has invalid verified float facts")
+        if type(self.large_cap_entries_enabled) is not bool:
+            raise ConfigError("LARGE_CAP_ENTRIES_ENABLED must be true or false")
         if type(self.crypto_paper_execution_enabled) is not bool:
             raise ConfigError("CRYPTO_PAPER_EXECUTION_ENABLED must be true or false")
+        if self.crypto_universe_mode not in {"static", "dynamic"}:
+            raise ConfigError("CRYPTO_UNIVERSE_MODE must be static or dynamic")
         if self.data_feed not in {"iex", "sip"}:
             raise ConfigError("ALPACA_DATA_FEED must be iex or sip")
-        if len(self.watchlist) > 10 or any(not SYMBOL.fullmatch(s) for s in self.watchlist):
+        if (not self.paper_exploration_enabled and len(self.watchlist) > 10) or any(not SYMBOL.fullmatch(s) for s in self.watchlist):
             raise ConfigError("WATCHLIST must contain at most 10 valid uppercase equity symbols")
         if self.crypto_watchlist:
             try:
                 from .crypto_observation import _pairs
                 from .paper_risk import CRYPTO_PAPER_PAIRS
-                _pairs(self.crypto_watchlist)
-                # This first implementation is restricted to reviewed US spot pairs.
-                if any(p not in CRYPTO_PAPER_PAIRS for p in self.crypto_watchlist):
-                    raise ValueError
+                if self.crypto_uses_catalog:
+                    from .crypto_discovery import is_usd_crypto_pair
+                    if (len(set(self.crypto_watchlist)) != len(self.crypto_watchlist)
+                            or any(not is_usd_crypto_pair(p) for p in self.crypto_watchlist)):
+                        raise ValueError
+                else:
+                    _pairs(self.crypto_watchlist)
+                    if any(p not in CRYPTO_PAPER_PAIRS for p in self.crypto_watchlist):
+                        raise ValueError
             except (TypeError, ValueError) as exc:
-                raise ConfigError("CRYPTO_WATCHLIST must contain 1-10 unique uppercase USD crypto pairs") from exc
+                scope = "unique uppercase USD crypto pairs" if self.crypto_uses_catalog else "reviewed BTC/USD, ETH/USD or SOL/USD pairs"
+                raise ConfigError(f"CRYPTO_WATCHLIST must contain {scope}") from exc
         try:
             from .forex_risk import ForexRiskConfig
             from .oanda import parse_forex_watchlist, validate_account_id, validate_token
@@ -189,6 +248,9 @@ class Config:
         if (type(self.crypto_max_quote_age_seconds) not in (int, float)
                 or not 0 < self.crypto_max_quote_age_seconds <= 30):
             raise ConfigError("CRYPTO_MAX_QUOTE_AGE_SECONDS must be greater than 0 and at most 30")
+        cap = self.crypto_entry_max_spread_bps
+        if cap is not None and (not isinstance(cap, Decimal) or not cap.is_finite() or not 0 < cap <= 25):
+            raise ConfigError("CRYPTO_ENTRY_MAX_SPREAD_BPS must be greater than 0 and at most 25")
         if (type(self.crypto_momentum_min_rise_pct) not in (int, float)
                 or not 0 < self.crypto_momentum_min_rise_pct <= 2):
             raise ConfigError("CRYPTO_MOMENTUM_MIN_RISE_PCT must be greater than 0 and at most 2")
@@ -251,10 +313,17 @@ class Config:
             if not isinstance(value, dict):
                 raise ConfigError(f"{name} must be a JSON object")
             return value
+        from .day_trade_data import parse_verified_float_facts
+        try:
+            float_facts = parse_verified_float_facts(env.get("DAY_TRADE_FLOAT_FACTS_JSON", ""))
+        except (ValueError, ArithmeticError, RecursionError):
+            raise ConfigError("DAY_TRADE_FLOAT_FACTS_JSON has invalid verified float facts") from None
         try:
             return cls(
                 mode=env.get("MOMENTUM_MODE", "demo").lower(),
                 paper_enabled=flag(env.get("PAPER_TRADING_ENABLED"), "PAPER_TRADING_ENABLED"),
+                paper_exploration_enabled=flag(env.get("PAPER_EXPLORATION_ENABLED"), "PAPER_EXPLORATION_ENABLED"),
+                paper_order_equity_fraction=float(env.get("PAPER_ORDER_EQUITY_FRACTION", "0.05")),
                 paper_reviewed_config_hash=env.get("PAPER_REVIEWED_CONFIG_HASH", ""),
                 api_key=env.get("ALPACA_API_KEY", ""), api_secret=env.get("ALPACA_SECRET_KEY", ""),
                 control_token=env.get("WORKER_CONTROL_TOKEN", ""),
@@ -262,9 +331,13 @@ class Config:
                 watchlist=_watchlist(env.get("WATCHLIST", "")),
                 crypto_watchlist=tuple(s.strip().upper() for s in env.get("CRYPTO_WATCHLIST", "").split(",") if s.strip()),
                 crypto_paper_execution_enabled=flag(env.get("CRYPTO_PAPER_EXECUTION_ENABLED"), "CRYPTO_PAPER_EXECUTION_ENABLED"),
+                crypto_universe_mode=env.get("CRYPTO_UNIVERSE_MODE", "static").strip().lower(),
                 crypto_max_quote_age_seconds=float(env.get("CRYPTO_MAX_QUOTE_AGE_SECONDS", "2")),
+                crypto_entry_max_spread_bps=_crypto_entry_max_spread(env.get("CRYPTO_ENTRY_MAX_SPREAD_BPS")),
                 crypto_momentum_min_rise_pct=float(env.get("CRYPTO_MOMENTUM_MIN_RISE_PCT", "0.5")),
                 stock_max_trade_age_seconds=_optional_float(env.get("STOCK_MAX_TRADE_AGE_SECONDS")),
+                large_cap_entries_enabled=(True if env.get("LARGE_CAP_ENTRIES_ENABLED") in (None, "") else
+                                           flag(env.get("LARGE_CAP_ENTRIES_ENABLED"), "LARGE_CAP_ENTRIES_ENABLED")),
                 oanda_practice_api_token=env.get("OANDA_PRACTICE_API_TOKEN", ""),
                 oanda_practice_account_id=env.get("OANDA_PRACTICE_ACCOUNT_ID", ""),
                 oanda_environment=env.get("OANDA_ENVIRONMENT", "").strip().lower(),
@@ -272,6 +345,9 @@ class Config:
                 forex_watchlist=forex_watchlist,
                 forex_risk_overrides=obj("OANDA_FOREX_RISK_CONFIG_JSON"),
                 day_trade_profile=_day_trade_profile(env.get("DAY_TRADE_PROFILE", "")),
+                day_trade_float_facts=float_facts,
+                day_trade_float_mode=env.get("DAY_TRADE_FLOAT_MODE", "legacy").strip().lower(),
+                sec_edgar_user_agent=env.get("SEC_EDGAR_USER_AGENT", "").strip(),
                 db_path=env.get("JOURNAL_PATH", "./data/momentum.sqlite3"),
                 export_dir=env.get("EXPORT_DIR", "./exports"),
                 metadata_path=env.get("SYMBOL_METADATA_PATH", "./symbol_metadata.json"),
@@ -304,6 +380,20 @@ class Config:
         return report(self.day_trade_profile, watchlist=self.watchlist, data_feed=self.data_feed,
                       risk_overrides=self.risk_overrides)
 
+    @property
+    def crypto_ranked(self):
+        return self.crypto_universe_mode == "dynamic"
+
+    @property
+    def crypto_uses_catalog(self):
+        return self.crypto_ranked or self.paper_exploration_enabled
+
+    @property
+    def crypto_universe_policy(self):
+        if self.crypto_ranked:
+            return "ranked_broker_tradable_usd_spot"
+        return "all_broker_tradable_usd_spot" if self.paper_exploration_enabled else "configured_watchlist"
+
     def paper_blockers(self):
         reasons = []
         if self.mode != "paper":
@@ -312,14 +402,14 @@ class Config:
             reasons.append("paper_execution_not_enabled")
         if not self.api_key or not self.api_secret:
             reasons.append("paper_credentials_missing")
-        if not self.watchlist:
+        if not self.watchlist and not self.paper_exploration_enabled:
             reasons.append("watchlist_missing")
         strategy = _strategy(self.strategy_overrides)
-        if strategy.allowed_symbols and any(symbol not in strategy.allowed_symbols for symbol in self.watchlist):
+        if not self.paper_exploration_enabled and strategy.allowed_symbols and any(symbol not in strategy.allowed_symbols for symbol in self.watchlist):
             reasons.append("watchlist_outside_strategy_universe")
-        if strategy.requires_float_catalyst and not Path(self.metadata_path).is_file():
+        if not self.paper_exploration_enabled and strategy.requires_float_catalyst and not Path(self.metadata_path).is_file():
             reasons.append("point_in_time_symbol_metadata_missing")
-        if strategy.preset_spec.gated and not strategy.enable_gated_presets:
+        if not self.paper_exploration_enabled and strategy.preset_spec.gated and not strategy.enable_gated_presets:
             reasons.append("gated_preset_disabled")
         if strategy.preset_spec.required_feed == "sip" and self.data_feed != "sip":
             reasons.append("small_cap_requires_sip_feed")
@@ -330,7 +420,7 @@ class Config:
                 reasons.append("oanda_environment_not_practice")
             if not self.oanda_practice_api_token or not self.oanda_practice_account_id:
                 reasons.append("oanda_practice_credentials_missing")
-        if self.crypto_paper_execution_enabled and not self.crypto_watchlist:
+        if self.crypto_paper_execution_enabled and not self.crypto_watchlist and not self.crypto_uses_catalog:
             reasons.append("crypto_watchlist_missing")
         if self.day_trade_profile:
             from .day_trade_profiles import global_blockers
@@ -352,6 +442,14 @@ class Config:
                     "accounting_history_start": self.accounting_history_start,
                     "order_type": "limit", "time_in_force": "day", "extended_hours": True,
                     "execution_host": PAPER_API_HOST}
+        if self.paper_exploration_enabled:
+            from .handbook import EXPLORATION_KNOWLEDGE_VERSION
+            settings["paper_exploration"] = {
+                "enabled": True, "crypto_universe": self.crypto_universe_policy,
+                "order_equity_fraction": str(Decimal(str(self.paper_order_equity_fraction)).normalize()),
+                "learning_policy": EXPLORATION_KNOWLEDGE_VERSION,
+                "risk_policy": "paper_hard_caps_v1",
+                "live_execution_supported": False}
         if self.ai_cotrade:
             settings["ai_cotrade"] = dict(self.ai_cotrade)
         if self.ai_paper_execute:
@@ -367,19 +465,30 @@ class Config:
         # Off by default, and absent from the hash until armed, so a crypto
         # watchlist alone still matches today's reviewed equity configuration.
         if self.crypto_paper_execution_enabled:
+            from .crypto_costs import crypto_entry_spread_limit, reviewed_cost_policy
+            from .crypto_pnl import MIN_UNKNOWN_PNL_DEBIT
+            spread_cap = crypto_entry_spread_limit(self)
             settings["crypto_paper_orders"] = {
                 "enabled": True,
                 "execution_host": PAPER_API_HOST,
-                "pairs": list(self.crypto_watchlist),
-                "time_in_force": ["gtc", "ioc"],
+                "pairs": self.crypto_universe_policy if self.crypto_uses_catalog else list(self.crypto_watchlist),
+                "time_in_force": ["ioc"] if self.crypto_ranked else ["gtc", "ioc"],
+                "risk_policy": {"max_risk": "25", "max_daily_loss": "75", "max_notional": "1000",
+                                "max_exposure": "1000", "max_open_positions": 3},
+                "cost_policy": reviewed_cost_policy(),
+                "recovery_policy": {"inventory": "per_pair_reserved_broker_excess_v1",
+                                    "unknown_pnl": "attested_utc_debit_v1",
+                                    "minimum_loss_debit_usd": str(MIN_UNKNOWN_PNL_DEBIT)},
             }
-            # Absent at the 2 s default, so existing reviewed hashes are unchanged.
-            if self.crypto_max_quote_age_seconds != 2:
-                settings["crypto_paper_orders"]["max_quote_age_seconds"] = str(
-                    Decimal(str(self.crypto_max_quote_age_seconds)).normalize())
-            if Decimal(str(self.crypto_momentum_min_rise_pct)) != Decimal("0.5"):
-                settings["crypto_paper_orders"]["momentum_min_rise_pct"] = str(
-                    Decimal(str(self.crypto_momentum_min_rise_pct)).normalize())
+            if spread_cap is not None:
+                settings["crypto_paper_orders"]["entry_quote_max_spread_bps"] = format(spread_cap.normalize(), "f")
+            if self.crypto_ranked:
+                from .crypto_discovery import review_settings
+                settings["crypto_paper_orders"]["universe"] = review_settings(max_spread_bps=spread_cap)
+            settings["crypto_paper_orders"]["max_quote_age_seconds"] = str(
+                Decimal(str(self.crypto_max_quote_age_seconds)).normalize())
+            settings["crypto_paper_orders"]["momentum_min_rise_pct"] = str(
+                Decimal(str(self.crypto_momentum_min_rise_pct)).normalize())
         # Absent unless enabled, so existing reviewed hashes are unchanged.
         if self.accounting_baseline_auto:
             settings["accounting_baseline_auto"] = "empty_inventory_proven_by_broker_v1"
@@ -387,23 +496,37 @@ class Config:
         if self.day_trade_profile:
             from .day_trade_profiles import hash_settings
             settings["day_trade_profile"] = hash_settings(self.day_trade_profile, self.risk_overrides, self.data_feed)
+            if self.day_trade_float_mode == "sec_outstanding":
+                from .sec_float import SEC_FLOAT_POLICY, SEC_SHARE_MAX_AGE_DAYS
+                settings["day_trade_profile"]["float_provider_policy"] = {
+                    "source": SEC_FLOAT_POLICY, "max_report_age_days": SEC_SHARE_MAX_AGE_DAYS}
+            if self.day_trade_float_facts:
+                settings["day_trade_profile"]["verified_float_facts"] = sorted(
+                    fact.review_value() for fact in self.day_trade_float_facts)
         # Absent until set, so today's reviewed hash is unchanged at default.
         if self.stock_max_trade_age_seconds is not None:
             settings["stock_max_trade_age_seconds"] = str(
                 Decimal(str(self.stock_max_trade_age_seconds)).normalize())
+        # The watchlist-entry pause only restricts the approved configuration.
+        # Clearing it restores that same reviewed stock scope and risk policy.
         return sha256(json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def public(self):
         return {
             "mode": self.mode, "paper_enabled": self.paper_enabled,
+            "paper_exploration_enabled": self.paper_exploration_enabled,
+            "paper_order_equity_fraction": self.paper_order_equity_fraction,
+            "crypto_universe": self.crypto_universe_policy,
             "paper_host": PAPER_API_HOST, "data_host": DATA_API_HOST, "data_feed": self.data_feed,
             "paper_credentials_present": bool(self.api_key and self.api_secret),
             "watchlist": list(self.watchlist), "crypto_watchlist": list(self.crypto_watchlist),
+            "crypto_universe_mode": self.crypto_universe_mode,
             "crypto_paper_execution_enabled": bool(self.crypto_paper_execution_enabled),
             "crypto_paper_order_host": PAPER_API_HOST,
             "crypto_max_quote_age_seconds": self.crypto_max_quote_age_seconds,
             "crypto_momentum_min_rise_pct": self.crypto_momentum_min_rise_pct,
             "stock_max_trade_age_seconds": self.stock_max_trade_age_seconds,
+            "large_cap_entries_enabled": self.large_cap_entries_enabled,
             "forex_watchlist": list(self.forex_watchlist),
             "oanda_practice_configured": bool(self.oanda_practice_api_token and self.oanda_practice_account_id),
             "oanda_environment": self.oanda_environment or None,
@@ -413,6 +536,8 @@ class Config:
             "oanda_practice_stream_host": "stream-fxpractice.oanda.com",
             "strategy_preset": _strategy(self.strategy_overrides).preset,
             "day_trade_profile": self._day_trade_report(),
+            "day_trade_verified_float_fact_count": len(self.day_trade_float_facts),
+            "day_trade_float_mode": self.day_trade_float_mode,
             "quote_max_age_seconds": self.quote_max_age_seconds,
             "order_ttl_seconds": self.order_ttl_seconds,
             "strategy_overrides": self.strategy_overrides, "risk_overrides": self.risk_overrides,

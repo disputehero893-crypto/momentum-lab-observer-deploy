@@ -2,7 +2,9 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from momentum import day_trade_data as dd
@@ -358,8 +360,49 @@ class TransportTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dd.default_transport(url, {}, 1.0)
 
-    def test_allowed_hosts_are_exactly_two(self):
-        self.assertEqual(dd.ALLOWED_HOSTS, {"https://financialmodelingprep.com", "https://data.alpaca.markets"})
+    def test_allowed_hosts_are_exact_market_data_and_public_edgar_hosts(self):
+        self.assertEqual(dd.ALLOWED_HOSTS, {"https://financialmodelingprep.com", "https://data.alpaca.markets",
+                                           "https://data.sec.gov", "https://www.sec.gov"})
+
+    def test_transport_streams_with_edgar_only_body_limit(self):
+        class Response:
+            status = 200
+
+            def __init__(self):
+                self.reads = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def read(self, size):
+                self.reads.append(size)
+                return b" " * size
+
+        for host, limit in ((dd.SEC_DATA_HOST, dd.SEC_MAX_BODY_BYTES), (dd.SEC_WWW_HOST, dd.SEC_MAX_BODY_BYTES),
+                            (dd.FMP_HOST, dd.MAX_BODY_BYTES), (dd.DATA_API_HOST, dd.MAX_BODY_BYTES)):
+            with self.subTest(host=host):
+                response = Response()
+                opener = SimpleNamespace(open=lambda *_args, **_kwargs: response)
+                with patch.object(dd, "build_opener", return_value=opener):
+                    status, body = dd.default_transport(host + "/data.json", {}, 1.0)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(body), limit + 1)
+                self.assertEqual(sum(response.reads), limit + 1)
+                self.assertLessEqual(max(response.reads), 65_536)
+
+    def test_large_edgar_json_is_accepted_but_oversize_and_other_hosts_fail(self):
+        body = b"{}" + b" " * (dd.MAX_BODY_BYTES - 1)
+        clock = Clock()
+        client = dd._Client(lambda *_: (200, body), 1, dd.RateLimiter(4, 1, clock), clock, 60)
+        self.assertEqual(client.get_json(dd.SEC_DATA_HOST + "/data.json", {}), {})
+        self.assertIsNone(client.get_json(dd.DATA_API_HOST + "/data.json", {}))
+        self.assertEqual(client.last_error, "body_too_large")
+        body = b"{}" + b" " * (dd.SEC_MAX_BODY_BYTES - 1)
+        self.assertIsNone(client.get_json(dd.SEC_DATA_HOST + "/data.json", {}))
+        self.assertEqual(client.last_error, "body_too_large")
 
     def test_rate_limiter_window(self):
         clock = Clock()

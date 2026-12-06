@@ -28,21 +28,23 @@ def build_ai_intent(snapshot: Mapping[str, Any], cfg: StrategyConfig, signal: An
         if signal is None or getattr(signal, "status", None) != "ok" or signal.call != "buy":
             return None, "ai_signal_not_buy"
         spec = cfg.preset_spec
-        if spec.gated and not cfg.enable_gated_presets:
+        if not cfg.paper_exploration_enabled and spec.gated and not cfg.enable_gated_presets:
             return None, "gated_preset_disabled"
         now, symbol, feed, quote = _market(snapshot, cfg)
         if symbol != signal.symbol:
             return None, "ai_symbol_mismatch"
-        if symbol not in tuple(watchlist):
+        if not cfg.paper_exploration_enabled and symbol not in tuple(watchlist):
             return None, "ai_symbol_outside_watchlist"
-        if cfg.allowed_symbols and symbol not in cfg.allowed_symbols:
+        if not cfg.paper_exploration_enabled and cfg.allowed_symbols and symbol not in cfg.allowed_symbols:
             return None, "symbol_not_in_preset_universe"
         if spec.required_feed == "iex" and feed != "iex":
             return None, "liquid_preset_requires_iex"
         if spec.required_feed == "sip" and feed != "sip":
             return None, "small_cap_requires_sip_feed"
         local = now.astimezone(NY)
-        if not time.fromisoformat(cfg.trade_start_et) <= local.time() < time.fromisoformat(cfg.trade_end_et):
+        begin = time(9, 30) if cfg.paper_exploration_enabled else time.fromisoformat(cfg.trade_start_et)
+        end = time(16) if cfg.paper_exploration_enabled else time.fromisoformat(cfg.trade_end_et)
+        if not begin <= local.time() < end:
             return None, "outside_entry_window"
         if snapshot.get("mode", "paper") != "paper":
             return None, "live_mode_forbidden"
@@ -52,18 +54,18 @@ def build_ai_intent(snapshot: Mapping[str, Any], cfg: StrategyConfig, signal: An
         if session_date(session.get("date")) != local.date() or local.weekday() >= 5:
             return None, "session_ineligible"
         spread = quote.ask - quote.bid
-        if spread > cfg.max_spread or spread / quote.bid * 10000 > cfg.max_spread_bps:
+        if not cfg.paper_exploration_enabled and (spread > cfg.max_spread or spread / quote.bid * 10000 > cfg.max_spread_bps):
             return None, "spread_too_wide"
         entry = quote.ask
-        if not cfg.min_price <= entry <= cfg.max_price:
+        if not cfg.paper_exploration_enabled and not cfg.min_price <= entry <= cfg.max_price:
             return None, "price_outside_preset_range"
         if signal.price is not None:
             read_price = positive_decimal(signal.price, "signal.price")
-            if abs(entry - read_price) / read_price > MAX_PRICE_DRIFT:
+            if not cfg.paper_exploration_enabled and abs(entry - read_price) / read_price > MAX_PRICE_DRIFT:
                 return None, "price_moved_since_ai_read"
         bars = [Bar.from_dict(b, feed) for b in snapshot.get("bars", ())]
-        bars = [b for b in bars if b.end <= now]
-        if len(bars) < STOP_LOOKBACK_BARS:
+        bars = [b for b in bars if b.end <= now and b.available_at <= now]
+        if len(bars) < (1 if cfg.paper_exploration_enabled else STOP_LOOKBACK_BARS):
             return None, "not_enough_completed_bars"
         recent = bars[-STOP_LOOKBACK_BARS:]
         stop = min(b.low for b in recent) - cfg.tick_size

@@ -89,6 +89,61 @@ class Fixture:
 
 
 class ObservationTests(unittest.TestCase):
+    def test_stock_failure_preserves_crypto_scan_and_rechecks_the_halt_channel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(directory, armed=True)
+            config = replace(fixture.config, crypto_watchlist=("ETH/USD",), crypto_paper_execution_enabled=True)
+            fixture.config = replace(config, paper_reviewed_config_hash=config.review_hash())
+
+            class EmptyCryptoQuotes:
+                collected = False
+
+                def collect(self):
+                    self.collected = True
+                    return None
+
+            collector = EmptyCryptoQuotes()
+            call_order = []
+
+            def poll():
+                call_order.append(collector.collected)
+                if collector.collected:
+                    raise RuntimeError("timeout")
+                return []
+
+            with fixture.worker(crypto_collector=collector) as worker:
+                with (patch.object(worker, "_snapshots", side_effect=RuntimeError("stock fixture failure")),
+                      patch.object(worker, "_commands", side_effect=poll),
+                      patch.object(collector, "collect", wraps=collector.collect) as quotes,
+                      patch.object(worker, "_maybe_crypto_paper") as crypto):
+                    failed = worker.cycle()
+            self.assertEqual(failed["error_code"], "market_observation_failed")
+            self.assertEqual(failed["command_dispatch_error"]["poll"], "before_crypto")
+            self.assertEqual(call_order, [False, True])
+            quotes.assert_called_once()
+            crypto.assert_not_called()
+
+    def test_changed_bound_paper_account_stops_late_crypto_order_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(directory, armed=True)
+            config = replace(fixture.config, crypto_watchlist=("ETH/USD",), crypto_paper_execution_enabled=True)
+            fixture.config = replace(config, paper_reviewed_config_hash=config.review_hash())
+
+            class EmptyCryptoQuotes:
+                def collect(self):
+                    return None
+
+            with fixture.worker(crypto_collector=EmptyCryptoQuotes()) as worker:
+                with patch.object(worker, "_maybe_crypto_paper", return_value=None) as crypto:
+                    self.assertIsNone(worker.cycle()["error_code"])
+                    crypto.assert_called_once()
+                    crypto.reset_mock()
+                    fixture.account_id = "22222222-2222-4222-8222-222222222222"
+                    failed = worker.cycle()
+                    crypto.assert_not_called()
+            self.assertIn("crypto_paper_account_unverified", failed["blockers"])
+            self.assertEqual(failed["error_code"], "paper_account_check_failed")
+
     def test_read_only_transport_works_without_execution_setting_and_rejects_all_mutations(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Fixture(directory)

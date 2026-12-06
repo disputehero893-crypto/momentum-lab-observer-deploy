@@ -14,9 +14,9 @@ EMPTY_ENV_HASH = "967ee2aa1c10fe71af86c7133b1219c9b98a5c30519a0e3695a3390b1bb4ad
 # Same shape as the reviewed hosted worker (stock watchlist + armed crypto paper), no secrets.
 HOSTED_SHAPE_ENV = {"MOMENTUM_MODE": "paper", "WATCHLIST": "AAPL,MSFT,SPY",
                     "CRYPTO_WATCHLIST": "BTC/USD,ETH/USD,SOL/USD", "CRYPTO_PAPER_EXECUTION_ENABLED": "true"}
-HOSTED_SHAPE_HASH = "ecf1ef66c9baf008608a3394ed5493c14da326f4c500dfb9a808860cea775e2f"
+HOSTED_SHAPE_HASH = "aaa59bec7e16943c72a8251decbc23af4ee03bddf927b545364f3a76493dab69"
 # The same hosted shape with DAY_TRADE_PROFILE=small_cap_candle_patterns_iex_v1.
-CANDLE_IEX_HOSTED_SHAPE_HASH = "d83ed0aff7de799ebbcb0feca0c467c3b05e390bb668c492251c13b0b997d806"
+CANDLE_IEX_HOSTED_SHAPE_HASH = "eae5fdecb842a2d4fa33ffb1665b27a06112f30f23da637afcffdb5d63726e66"
 
 
 class OffByDefaultTests(unittest.TestCase):

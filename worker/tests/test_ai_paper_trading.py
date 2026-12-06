@@ -1,7 +1,7 @@
 """Offline tests for Gemini paper execution (AI_PAPER_TRADING.md). The model is always a stub."""
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 import json
 from pathlib import Path
 import tempfile
@@ -20,6 +20,7 @@ from momentum.crypto_paper_loop import CryptoPaperLoop
 from momentum.journal import Journal
 import momentum.crypto_execution as crypto_execution
 from test_crypto_paper_autopilot import NOW, PAIR, Transport, watch
+from test_crypto_paper_execution import asset_read
 from worker_fakes import armed_config
 
 FAKE_KEY = "AIza-FAKE-TEST-KEY-never-real-000000000000000000"
@@ -38,6 +39,14 @@ class StubModel:
         if isinstance(item, BaseException):
             raise item
         return item
+
+
+class VenuePrecisionTransport(Transport):
+    def __call__(self, *args, **kwargs):
+        response = super().__call__(*args, **kwargs)
+        if hasattr(self, "held_qty"):
+            self.held_qty = self.held_qty.quantize(Decimal("0.000000001"), rounding=ROUND_DOWN)
+        return response
 
 
 def reply(action="enter", *, confidence=0.9, size=1.0, pair=PAIR, reason="clean rise", **extra):
@@ -142,10 +151,13 @@ class GateTests(unittest.TestCase):
         calls = []
 
         def transport(method, url, headers, payload):
-            calls.append(method)
+            calls.append((method, url))
             if method == "POST":
                 order.update(payload)
                 return {**order, "status": "accepted", "filled_qty": "0"}
+            response = asset_read(method, url, qty=Decimal(order["qty"]) * Decimal("0.9975"))
+            if response is not None:
+                return response
             return {**order, "status": "filled", "filled_qty": order["qty"], "filled_avg_price": "100"}
 
         with tempfile.TemporaryDirectory() as directory:
@@ -159,7 +171,9 @@ class GateTests(unittest.TestCase):
             self.assertEqual(confirmed["decisions"][-1]["action"], "buy")
             self.assertEqual(loop.trader.book.entries_today(), 1)
             self.assertEqual(loop.trader.book.open[PAIR]["entry"], "100")
-            self.assertEqual(calls, ["POST", "GET"])
+            self.assertEqual([method for method, _ in calls], ["POST", "GET", "GET"])
+            self.assertIn("/v2/positions/", calls[-1][1])
+            self.assertLess(loop.positions[PAIR]["qty"], Decimal(order["qty"]))
 
     def test_armed_ai_entry_reaches_only_the_paper_host(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -247,7 +261,7 @@ class GateTests(unittest.TestCase):
 
     def test_protective_stop_runs_before_ai_and_ai_exit_sells(self):
         with tempfile.TemporaryDirectory() as directory:
-            transport = Transport()
+            transport = VenuePrecisionTransport()
             loop, mono = make_loop(directory, StubModel(reply("enter"), reply("hold")), transport=transport)
             two_cycles(loop)
             self.assertEqual(len(transport.calls), 1)
@@ -258,14 +272,14 @@ class GateTests(unittest.TestCase):
             self.assertFalse(loop.trader.book.outcomes[0]["win"])
 
         with tempfile.TemporaryDirectory() as directory:
-            transport = Transport()
+            transport = VenuePrecisionTransport()
             loop, mono = make_loop(directory, StubModel(reply("enter"), reply("exit", confidence=0.8)),
                                    transport=transport)
             two_cycles(loop)
             mono.t += 601
-            transport.market_price = "100.3"
-            loop.cycle(watch(NOW, "100.3", "100.32"))   # asks for the exit decision
-            out = loop.cycle(watch(NOW, "100.3", "100.32"))
+            transport.market_price = "100.9"
+            loop.cycle(watch(NOW, "100.9", "100.92"))   # asks for the exit decision
+            out = loop.cycle(watch(NOW, "100.9", "100.92"))
             self.assertEqual(out["decisions"][-1]["reason"], "ai_exit")
             self.assertEqual(transport.calls[-1]["payload"]["side"], "sell")
             self.assertTrue(loop.trader.book.outcomes[-1]["win"])

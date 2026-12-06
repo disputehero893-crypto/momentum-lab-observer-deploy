@@ -63,6 +63,22 @@ def roomy_limits(**changes):
     return RiskLimits(**values)
 
 
+def asset_read(method, url, *, qty="1", available=None):
+    """Minimal Alpaca-shaped read fixtures shared by the order tests."""
+    if method != "GET":
+        return None
+    path = urlsplit(url).path
+    symbol = path.rsplit("/", 1)[-1]
+    if path.startswith("/v2/positions/"):
+        return {"symbol": symbol, "asset_class": "crypto", "side": "long", "qty": str(qty),
+                "qty_available": str(qty if available is None else available)}
+    if path.startswith("/v2/assets/"):
+        return {"class": "crypto", "symbol": symbol, "tradable": True,
+                "min_order_size": "0.000000001", "min_trade_increment": "0.000000001",
+                "price_increment": "0.000000001"}
+    return None
+
+
 class RecordingTransport:
     def __init__(self):
         self.calls = []
@@ -73,6 +89,9 @@ class RecordingTransport:
             raise AssertionError("crypto order targeted " + str(host))
         if host == LIVE_HOST:
             raise AssertionError("live trading host was contacted")
+        response = asset_read(method, url)
+        if response is not None:
+            return response
         self.calls.append({"method": method, "url": url, "headers": dict(headers), "payload": payload})
         echoed = dict(payload)
         echoed.update({

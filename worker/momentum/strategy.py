@@ -7,10 +7,11 @@ float/news profile remains a gated preset. See worker/STRATEGY_PRESETS.md.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from hashlib import sha256
+import json
 import re
 from typing import Any, Mapping
 
@@ -35,6 +36,7 @@ class StrategyConfig:
     profile: str = PROFILE_LIQUID_IEX
     preset: str = PRESET_LIQUID_IEX
     mode: str = "paper"
+    paper_exploration_enabled: bool = False
     min_price: Decimal = Decimal("5")
     max_price: Decimal = Decimal("1000")
     min_gain_pct: Decimal = Decimal("0.10")
@@ -71,7 +73,10 @@ class StrategyConfig:
 
     @property
     def config_id(self) -> str:
-        return config_fingerprint(self)
+        settings = asdict(self)
+        if not self.paper_exploration_enabled:
+            settings.pop("paper_exploration_enabled")
+        return sha256(json.dumps(plain(settings), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     @property
     def preset_spec(self) -> PresetSpec:
@@ -99,6 +104,8 @@ class StrategyConfig:
     def __post_init__(self) -> None:
         if self.mode != "paper":
             raise ValueError("Only paper mode is supported")
+        if type(self.paper_exploration_enabled) is not bool:
+            raise ValueError("paper_exploration_enabled must be a boolean")
         if type(self.requires_float_catalyst) is not bool or type(self.enable_gated_presets) is not bool:
             raise ValueError("Preset flags must be booleans")
         if type(self.require_strict_rising) is not bool or type(self.require_target_within_impulse_peak) is not bool:
@@ -114,7 +121,7 @@ class StrategyConfig:
         symbols = self.allowed_symbols
         if isinstance(symbols, list):
             symbols = tuple(symbols)
-        if not isinstance(symbols, tuple) or len(symbols) > 10 or any(type(symbol) is not str or not _SYMBOL.fullmatch(symbol) for symbol in symbols):
+        if not isinstance(symbols, tuple) or (not self.paper_exploration_enabled and len(symbols) > 10) or any(type(symbol) is not str or not _SYMBOL.fullmatch(symbol) for symbol in symbols):
             raise ValueError("allowed_symbols must be at most 10 uppercase symbols")
         if len(set(symbols)) != len(symbols):
             raise ValueError("allowed_symbols must be unique")
@@ -254,7 +261,11 @@ def _market(snapshot: Mapping[str, Any], cfg: StrategyConfig) -> tuple[datetime,
     if quote_data.get("symbol", symbol) != symbol:
         raise InputError("quote_symbol_mismatch")
     quote = Quote.from_dict(quote_data, feed)
-    quote.check_time(now, cfg.max_quote_age_seconds)
+    if cfg.paper_exploration_enabled:
+        if quote.timestamp > now or quote.received_at > now or quote.received_at < quote.timestamp:
+            raise InputError("future_or_invalid_quote")
+    else:
+        quote.check_time(now, cfg.max_quote_age_seconds)
     return now, symbol, feed, quote
 
 
@@ -314,6 +325,8 @@ def evaluate_setup(snapshot: Mapping[str, Any], config: StrategyConfig | None = 
 def _evaluate_setup(snapshot: Mapping[str, Any], cfg: StrategyConfig,
                     *, max_trade_age_seconds: float | Decimal | None = None) -> Decision:
     try:
+        if cfg.paper_exploration_enabled:
+            return _exploration_setup(snapshot, cfg)
         spec = cfg.preset_spec
         if spec.gated and not cfg.enable_gated_presets:
             return Decision.reject("gated_preset_disabled", metrics={
@@ -499,6 +512,55 @@ def _evaluate_setup(snapshot: Mapping[str, Any], cfg: StrategyConfig,
         return _input_error(error)
 
 
+def _exploration_setup(snapshot: Mapping[str, Any], cfg: StrategyConfig) -> Decision:
+    """A causal movement candidate without the legacy selection thresholds.
+
+    This remains a strategy signal: two observed, completed bars establish
+    direction. Missing prices, future bars and a closed exchange cannot be
+    turned into a fabricated trade opportunity.
+    """
+    now, symbol, feed, quote = _market(snapshot, cfg)
+    if snapshot.get("mode", "paper") != "paper":
+        return Decision.reject("live_mode_forbidden")
+    local = now.astimezone(NY)
+    session = snapshot.get("session", {})
+    if (not isinstance(session, Mapping) or session.get("is_trading_day") is not True
+            or session_date(session.get("date")) != local.date() or local.weekday() >= 5):
+        return Decision.reject("session_eligibility_unconfirmed")
+    if not time(9, 30) <= local.time() < time(16):
+        return Decision.reject("outside_regular_session")
+    if feed != cfg.preset_spec.required_feed and feed not in SYNTHETIC_FEEDS:
+        return Decision.reject("mixed_feed")
+    rows = snapshot.get("bars", [])
+    if not isinstance(rows, (list, tuple)) or len(rows) < 2:
+        return Decision.reject("movement_history_missing")
+    bars = [Bar.from_dict(row, feed) for row in rows[-2:]]
+    if any(b.end > now or b.available_at > now for b in bars):
+        return Decision.reject("lookahead_bar")
+    if bars[0].start >= bars[1].start or any(b.start.astimezone(NY).date() != local.date() for b in bars):
+        return Decision.reject("invalid_movement_history")
+    mid = (quote.bid + quote.ask) / 2
+    if bars[-1].close <= bars[-2].close and mid <= bars[-1].close:
+        return Decision.reject("momentum_not_rising")
+    entry = quote.ask
+    observed_low = min(b.low for b in bars)
+    stop = min(observed_low - cfg.tick_size, entry - cfg.tick_size)
+    if stop <= 0:
+        stop = min(observed_low, entry) / 2
+    target = entry + cfg.target_r * (entry - stop)
+    identity = f"{cfg.profile}|{cfg.config_id}|{symbol}|{feed}|exploration|{bars[-1].start.isoformat()}"
+    intent = plain({"symbol": symbol, "side": "buy", "mode": "paper", "profile": cfg.profile,
+                    "config_id": cfg.config_id, "entry_limit": entry, "limit_price": entry,
+                    "stop_price": stop, "target_price": target,
+                    "setup_id": sha256(identity.encode()).hexdigest()[:24],
+                    "observed_at": now, "feed": feed, "liquidity_volume": bars[-1].volume,
+                    "reason": "paper_exploration_momentum", "extended_hours": False})
+    return Decision(True, ("paper_exploration_momentum",), intent,
+                    plain({"paper_exploration_enabled": True,
+                           "recent_return": bars[-1].close / bars[-2].close - 1,
+                           "quote_age_seconds": (now - quote.timestamp).total_seconds()}))
+
+
 def evaluate_exit(position: Mapping[str, Any], snapshot: Mapping[str, Any],
                   config: StrategyConfig | None = None, *, force_reason: str | None = None) -> Decision:
     """Produce a paper sell intention; only a confirmed fill establishes flatness.
@@ -536,9 +598,9 @@ def _evaluate_exit(position: Mapping[str, Any], snapshot: Mapping[str, Any],
                 reason = "stop_reached"
             elif quote.bid >= target:
                 reason = "target_reached"
-            elif now.astimezone(NY).date() > opened.astimezone(NY).date() or now.astimezone(NY).time() >= time.fromisoformat(cfg.trade_end_et):
+            elif now.astimezone(NY).date() > opened.astimezone(NY).date() or now.astimezone(NY).time() >= (time(16) if cfg.paper_exploration_enabled else time.fromisoformat(cfg.trade_end_et)):
                 reason = "session_end"
-            elif now - opened >= timedelta(seconds=cfg.max_hold_seconds):
+            elif not cfg.paper_exploration_enabled and now - opened >= timedelta(seconds=cfg.max_hold_seconds):
                 reason = "maximum_holding_time"
         if reason is None:
             return Decision.reject("hold", metrics={"mark_bid": quote.bid})

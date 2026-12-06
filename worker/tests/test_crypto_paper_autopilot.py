@@ -1,7 +1,7 @@
 """Offline automatic paper-crypto loop. Fake quotes and a fake order transport."""
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from io import BytesIO
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -14,6 +14,7 @@ from momentum.journal import Journal
 from momentum.crypto_execution import PAPER_HOST, PAPER_ORIGIN
 import momentum.crypto_execution as crypto_execution
 from test_worker_observation import Fixture
+from test_crypto_paper_execution import asset_read
 from worker_fakes import armed_config
 
 
@@ -51,7 +52,13 @@ class Transport:
         host = urlsplit(url).hostname
         if host != PAPER_HOST:
             raise AssertionError("order host " + str(host))
+        response = asset_read(method, url, qty=self.held_qty if hasattr(self, "held_qty") else "1")
+        if response is not None:
+            return response
         self.calls.append({"method": method, "url": url, "payload": dict(payload)})
+        if payload["side"] == "buy":
+            self.held_qty = (Decimal(payload["qty"]) * Decimal("0.9975")).quantize(
+                Decimal("0.000000001"), rounding=ROUND_DOWN)
         return {"id": "paper-1", "status": "filled", "symbol": payload["symbol"],
                 "qty": payload["qty"], "side": payload["side"], "type": payload["type"],
                 "filled_qty": payload["qty"],
@@ -71,6 +78,9 @@ class AutopilotTests(unittest.TestCase):
         order = {}
 
         def transport(method, url, headers, payload):
+            response = asset_read(method, url)
+            if response is not None:
+                return response
             calls.append(method)
             self.assertEqual(urlsplit(url).hostname, PAPER_HOST)
             if method == "POST":
@@ -121,6 +131,9 @@ class AutopilotTests(unittest.TestCase):
         sent = []
 
         def transport(method, url, headers, payload):
+            response = asset_read(method, url, qty="0.25")
+            if response is not None:
+                return response
             self.assertEqual(method, "POST")
             self.assertEqual(urlsplit(url).hostname, PAPER_HOST)
             sent.append(payload)
@@ -152,7 +165,7 @@ class AutopilotTests(unittest.TestCase):
             done = loop.cycle(watch(now, "98", "98.02", pair=pair))
             self.assertEqual(done["decisions"][-1]["action"], "sell")
             self.assertEqual(done["decisions"][-1]["price"], "96")
-            self.assertEqual(loop.realized, Decimal("-1"))
+            self.assertEqual(loop.realized, Decimal("-1.06"))
             self.assertNotEqual(sent[0]["client_order_id"], sent[1]["client_order_id"])
             self.assertEqual(loop.positions, {})
 
@@ -170,6 +183,9 @@ class AutopilotTests(unittest.TestCase):
 
         def transport(method, url, headers, payload):
             self.assertEqual(urlsplit(url).hostname, PAPER_HOST)
+            response = asset_read(method, url, qty="0.6")
+            if response is not None:
+                return response
             if method == "GET":
                 self.assertEqual(url, PAPER_ORIGIN + "/v2/orders:by_client_order_id?client_order_id=" + legacy_id)
                 result = lookups.pop(0)
@@ -215,7 +231,7 @@ class AutopilotTests(unittest.TestCase):
             self.assertEqual(sent[0]["qty"], "0.6")
             self.assertNotEqual(sent[0]["client_order_id"], legacy_id)
             self.assertEqual(loop.positions, {})
-            self.assertEqual(loop.realized, Decimal("-2.6"))
+            self.assertEqual(loop.realized, Decimal("-2.8435"))
 
     def test_flag_off_places_no_orders(self):
         transport = Transport()
@@ -327,7 +343,7 @@ class AutopilotTests(unittest.TestCase):
             again = loop.cycle(watch(NOW, "101.20", "101.22", age_ms=150))
             self.assertEqual(again["orders_submitted"], 0)
             self.assertEqual(transport.calls[0]["payload"]["side"], "buy")
-            # One percent under the entry ask (100.82) is a stop.
+            # Both estimated fees are counted when the executable bid reaches the stop.
             stopped = loop.cycle(watch(NOW, "99.00", "99.02", age_ms=150))
             self.assertEqual(stopped["orders_submitted"], 1)
             self.assertEqual(stopped["decisions"][-1]["reason"], "stop_hit")
@@ -336,6 +352,8 @@ class AutopilotTests(unittest.TestCase):
             self.assertEqual(sell["type"], "market")
             self.assertEqual(sell["time_in_force"], "ioc")
             self.assertEqual(sell["symbol"], "BTC/USD")
+            self.assertEqual(Decimal(sell["qty"]), transport.held_qty)
+            self.assertLess(Decimal(sell["qty"]), qty)
             self.assertEqual(urlsplit(transport.calls[1]["url"]).hostname, PAPER_HOST)
             restarted = CryptoPaperLoop(cfg, journal=journal, clock=lambda: NOW, transport=transport)
             self.assertEqual(restarted.positions, {})

@@ -249,6 +249,34 @@ def record_day_trade_exits(worker, logger, result):
             state["day_trade_orders"].add(client_id)
 
 
+def record_candle_decisions(worker, logger):
+    """Ship at most 250 candles per cycle, with a durable replay cursor."""
+    if getattr(worker, "day_trade", None) is None or not hasattr(worker, "journal"):
+        return
+    from .day_trade_session import CANDLE_JOURNAL_EVENT, CANDLE_JOURNAL_RUN
+
+    journal = worker.journal
+    checkpoint_kind = "paper_candle_export_checkpoint"
+    checkpoint = journal.latest(checkpoint_kind, CANDLE_JOURNAL_RUN)
+    progress = checkpoint["payload"] if checkpoint else {"seq": 0, "offset": 0}
+    offset = progress["offset"]
+    after = progress["seq"] - (1 if offset else 0)
+    batches = journal.events(CANDLE_JOURNAL_RUN, after=after, limit=1, event_type=CANDLE_JOURNAL_EVENT)
+    if not batches:
+        return
+    batch = batches[0]
+    source = batch["payload"]
+    decisions = source["decisions"][offset:offset + 250]
+    logger.log_candle_decisions(batch_id=batch["event_id"], offset=offset,
+                                profile=source["profile"], decisions=decisions)
+    next_offset = offset + len(decisions)
+    if next_offset == len(source["decisions"]):
+        next_offset = 0
+    progress = {"seq": batch["seq"], "offset": next_offset}
+    journal.append(CANDLE_JOURNAL_RUN, checkpoint_kind, progress,
+                   key=f"candle-export:{batch['event_id']}:{next_offset}")
+
+
 def record_cycle(worker, result):
     logger = getattr(worker, "paper_run_logger", None)
     if logger is None or not getattr(logger, "enabled", False):
@@ -267,6 +295,13 @@ def record_cycle(worker, result):
     except Exception as exc:
         LOG.warning("paper run trade-event logging failed: %s", type(exc).__name__)
         return
+    if (getattr(worker, "day_trade", None) is not None
+            and monotonic() >= getattr(worker, "_paper_candle_retry_at", 0)):
+        try:
+            record_candle_decisions(worker, logger)
+        except Exception as exc:
+            worker._paper_candle_retry_at = monotonic() + 60
+            LOG.warning("paper candle-decision logging failed: %s", type(exc).__name__)
     try:
         state = _feed_state(worker, logger)
         cycle_id = result.get("cycle_id") or "unknown"
