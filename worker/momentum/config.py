@@ -57,6 +57,15 @@ def _crypto_entry_max_spread(raw):
     except (ArithmeticError, TypeError, ValueError):
         raise ConfigError("CRYPTO_ENTRY_MAX_SPREAD_BPS must be greater than 0 and at most 25") from None
 
+def _practice_notional(raw):
+    if raw is None or str(raw).strip() == "":
+        return Decimal("1000")
+    try:
+        return Decimal(str(raw).strip())
+    except (ArithmeticError, TypeError, ValueError):
+        raise ConfigError("PAPER_PRACTICE_TRADE_NOTIONAL_USD must be greater than 0 and at most 100000") from None
+
+
 def flag(value, name):
     if value is None or value == "":
         return False
@@ -102,6 +111,11 @@ class Config:
     # Stocks and the candle session keep RiskConfig.max_quote_age_seconds.
     crypto_max_quote_age_seconds: float = 2.0
     crypto_entry_max_spread_bps: Decimal | None = None
+    # Paper-only continuous practice: automatic entry blocks become no-ops.
+    # "off" keeps every gate. Refused outside MOMENTUM_MODE=paper.
+    paper_practice_mode: str = "off"
+    # Sizing target per practice entry (USD). Sizes trades; never blocks one.
+    paper_practice_trade_notional: Decimal = Decimal("1000")
     # crypto_spot_momentum_v1 minimum rise across 4 quotes, as a percent
     # (0.5 means 0.50%). Crypto-only; default keeps today's 0.50% bar.
     crypto_momentum_min_rise_pct: float = 0.5
@@ -193,6 +207,13 @@ class Config:
             raise ConfigError("CRYPTO_PAPER_EXECUTION_ENABLED must be true or false")
         if self.crypto_universe_mode not in {"static", "dynamic"}:
             raise ConfigError("CRYPTO_UNIVERSE_MODE must be static or dynamic")
+        if self.paper_practice_mode not in {"off", "continuous"}:
+            raise ConfigError("PAPER_PRACTICE_MODE must be off or continuous")
+        if self.paper_practice_mode != "off" and (self.mode != "paper" or self.paper_enabled is not True):
+            raise ConfigError("PAPER_PRACTICE_MODE requires MOMENTUM_MODE=paper and PAPER_TRADING_ENABLED=true")
+        notional = self.paper_practice_trade_notional
+        if not isinstance(notional, Decimal) or not notional.is_finite() or not 0 < notional <= 100000:
+            raise ConfigError("PAPER_PRACTICE_TRADE_NOTIONAL_USD must be greater than 0 and at most 100000")
         if self.data_feed not in {"iex", "sip"}:
             raise ConfigError("ALPACA_DATA_FEED must be iex or sip")
         if (not self.paper_exploration_enabled and len(self.watchlist) > 10) or any(not SYMBOL.fullmatch(s) for s in self.watchlist):
@@ -334,6 +355,8 @@ class Config:
                 crypto_universe_mode=env.get("CRYPTO_UNIVERSE_MODE", "static").strip().lower(),
                 crypto_max_quote_age_seconds=float(env.get("CRYPTO_MAX_QUOTE_AGE_SECONDS", "2")),
                 crypto_entry_max_spread_bps=_crypto_entry_max_spread(env.get("CRYPTO_ENTRY_MAX_SPREAD_BPS")),
+                paper_practice_mode=(env.get("PAPER_PRACTICE_MODE") or "off").strip().lower(),
+                paper_practice_trade_notional=_practice_notional(env.get("PAPER_PRACTICE_TRADE_NOTIONAL_USD")),
                 crypto_momentum_min_rise_pct=float(env.get("CRYPTO_MOMENTUM_MIN_RISE_PCT", "0.5")),
                 stock_max_trade_age_seconds=_optional_float(env.get("STOCK_MAX_TRADE_AGE_SECONDS")),
                 large_cap_entries_enabled=(True if env.get("LARGE_CAP_ENTRIES_ENABLED") in (None, "") else
@@ -379,6 +402,12 @@ class Config:
         from .day_trade_profiles import report
         return report(self.day_trade_profile, watchlist=self.watchlist, data_feed=self.data_feed,
                       risk_overrides=self.risk_overrides)
+
+    @property
+    def paper_practice(self):
+        """True only for paper mode with continuous practice. Live never qualifies."""
+        return (self.paper_practice_mode == "continuous" and self.mode == "paper"
+                and self.paper_enabled is True)
 
     @property
     def crypto_ranked(self):
@@ -507,6 +536,10 @@ class Config:
         if self.stock_max_trade_age_seconds is not None:
             settings["stock_max_trade_age_seconds"] = str(
                 Decimal(str(self.stock_max_trade_age_seconds)).normalize())
+        # Absent at default so existing reviewed hashes are unchanged.
+        if self.paper_practice_mode != "off":
+            settings["paper_practice_mode"] = self.paper_practice_mode
+            settings["paper_practice_trade_notional"] = format(self.paper_practice_trade_notional.normalize(), "f")
         # The watchlist-entry pause only restricts the approved configuration.
         # Clearing it restores that same reviewed stock scope and risk policy.
         return sha256(json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -521,6 +554,8 @@ class Config:
             "paper_credentials_present": bool(self.api_key and self.api_secret),
             "watchlist": list(self.watchlist), "crypto_watchlist": list(self.crypto_watchlist),
             "crypto_universe_mode": self.crypto_universe_mode,
+            "paper_practice_mode": self.paper_practice_mode,
+            "paper_practice_trade_notional": format(self.paper_practice_trade_notional, "f"),
             "crypto_paper_execution_enabled": bool(self.crypto_paper_execution_enabled),
             "crypto_paper_order_host": PAPER_API_HOST,
             "crypto_max_quote_age_seconds": self.crypto_max_quote_age_seconds,

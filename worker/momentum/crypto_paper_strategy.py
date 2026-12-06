@@ -127,7 +127,13 @@ def protection_decision(quote, held, *, now, time_and_profit=False):
 
 
 def decide_crypto(quote, history, position, *, risk_cfg, exposure, open_positions, realized_pnl,
-                  min_rise=None, account_equity=None, buying_power=None, ranked=False):
+                  min_rise=None, account_equity=None, buying_power=None, ranked=False,
+                  practice_notional=None):
+    """`practice_notional` (paper continuous practice only) removes the automatic
+    entry holds (quote age, daily loss, position count, open pair, risk and
+    notional caps) and sizes the buy to that USD target, bounded only by the
+    buying power the broker reports. The momentum signal and spread still apply."""
+    practice = practice_notional is not None
     """Return a buy, a sell, or a hold. `history` is older mids, not including `quote`."""
     exploration = getattr(risk_cfg, "paper_exploration_enabled", False)
     rise_floor = MIN_RISE if min_rise is None else _decimal(min_rise)
@@ -147,14 +153,14 @@ def decide_crypto(quote, history, position, *, risk_cfg, exposure, open_position
         except (ValueError, TypeError, KeyError, ArithmeticError):
             return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "invalid_crypto_input", "order": None}
     held = position if position and position.get("qty", Decimal("0")) > 0 else None
-    if quote["age_ms"] > risk_cfg.max_quote_age_seconds * 1000:
+    if not practice and quote["age_ms"] > risk_cfg.max_quote_age_seconds * 1000:
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "stale_quote", "order": None}
     if held is not None:
         now = quote["source_at"] + timedelta(milliseconds=quote["age_ms"])
         protection = protection_decision(quote, held, now=now, time_and_profit=ranked)
         if protection is not None:
             return protection
-        if not exploration:
+        if not exploration and not practice:
             return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "position_open", "order": None}
     points = [_decimal(value) for value in history] + [_decimal(quote["mid"])]
     if any(value <= 0 for value in points):
@@ -173,15 +179,23 @@ def decide_crypto(quote, history, position, *, risk_cfg, exposure, open_position
 
     if spread_bps > risk_cfg.max_spread_bps:
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "spread_too_wide", "order": None}
-    if realized_pnl <= -min(risk_cfg.max_daily_loss, Decimal("75")):
+    if not practice and realized_pnl <= -min(risk_cfg.max_daily_loss, Decimal("75")):
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "daily_loss_limit", "order": None}
-    if open_positions >= MAX_OPEN_POSITIONS:
+    if not practice and open_positions >= MAX_OPEN_POSITIONS:
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "position_limit", "order": None}
     if not trend_up:
         reason = "momentum_history_short" if len(points) < history_points else "momentum_not_rising"
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": reason, "order": None}
 
     stop = net_stop_bid(quote["ask"]).quantize(QTY_STEP, rounding=ROUND_DOWN)
+    if practice:
+        target = _decimal(practice_notional)
+        if buying_power is not None:
+            target = min(target, _decimal(buying_power))
+        qty = (target / quote["ask"]).quantize(QTY_STEP, rounding=ROUND_DOWN) if quote["ask"] > 0 else Decimal(0)
+        if qty <= 0 or stop <= 0:
+            return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "practice_size_zero", "order": None}
+        return _buy(pair, qty, quote, stop, rise_anchor)
     risk_unit = planned_unit_loss(quote["ask"], min(stop, quote["bid"]))
     trade_budget = min(risk_cfg.per_trade_risk, Decimal("25"),
                        min(risk_cfg.max_daily_loss, Decimal("75")) + min(realized_pnl, Decimal(0)))
@@ -198,6 +212,10 @@ def decide_crypto(quote, history, position, *, risk_cfg, exposure, open_position
     qty = min(risk_qty, notional_qty)
     if qty <= 0 or qty * risk_unit > trade_budget:
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "quantity_below_risk_step", "order": None}
+    return _buy(pair, qty, quote, stop, rise_anchor)
+
+
+def _buy(pair, qty, quote, stop, rise_anchor):
     return {
         "rule": RULE_NAME, "pair": pair, "action": "buy", "reason": "momentum_rise",
         "order": {
