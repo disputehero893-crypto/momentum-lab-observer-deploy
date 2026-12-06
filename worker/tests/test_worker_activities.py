@@ -77,7 +77,9 @@ class ActivityRequestTests(unittest.TestCase):
         params = activity_request_params(after=START, until=END)
         bad_requests = [
             {"method": "POST"}, {"method": "DELETE"}, {"data": True}, {"payload": {}},
-            {"path": "/v2/account/activities/FILL"}, {"path": "/v2/account/activities?activity_types=FILL"},
+            {"path": "/v2/account/activities/CFEE"}, {"path": "/v2/account/activities?activity_types=FILL"},
+            {"path": "/v2/account/activities/FILL", "method": "POST"},
+            {"path": "/v2/account/activities/FILL", "params": {**params, "symbols": "ETHUSD"}},
             {"params": {**params, "activity_types": "FILL"}}, {"params": {**params, "category": "trade_activity"}},
             {"params": {**params, "order_id": "abc"}}, {"params": {**params, "date": "2026-10-16"}},
             {"params": {**params, "direction": "desc"}}, {"params": {**params, "extra": "secret"}},
@@ -218,7 +220,7 @@ class ActivityNormalizationTests(unittest.TestCase):
     def test_unsupported_asset_side_currency_and_type_do_not_enter_ledger(self):
         # Reviewed crypto pairs are segregated (test_activity_completeness); an
         # unreviewed crypto asset still blocks.
-        changes = [{"symbol": "DOGE/USD"}, {"asset_class": "crypto"}, {"side": "sell_short"},
+        changes = [{"symbol": "DOGE/USDT"}, {"asset_class": "crypto"}, {"side": "sell_short"},
                    {"currency": "EUR"}, {"type": "replaced"}, {"type": []}, {"side": []}]
         for change in changes:
             observation = normalize_activity(fill(**change))

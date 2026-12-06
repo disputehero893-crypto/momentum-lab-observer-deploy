@@ -31,6 +31,20 @@ CODE_STATUSES = ("enforced", "enforced_stricter", "partial")
 # but main's default strategy does not use it, so it does not count as in_code.
 LOCATED_STATUSES = CODE_STATUSES + ("in_profile_off",)
 DEFAULT_PROMPT_CHARS = 7000
+EXPLORATION_KNOWLEDGE_VERSION = "paper-experiments-2026-12-05-v1"
+
+# These are explanations of signals to compare in experiments, not copies of
+# the superseded entry, position, dollar, session or loss-streak restrictions.
+_EXPLORATION_CONCEPTS = (
+    ("all", "RG-15", "Keep the observed signal, decision, execution and outcome linked so results can be reviewed by setup and time."),
+    ("all", "RG-06", "Compare ideas on later unseen observations and report sample sizes and how many variants were tried."),
+    ("all", "RG-05", "Measure spread, fill slippage and known fees separately. Unknown fees remain unknown; label any simulated costs."),
+    ("stocks", "DR-19", "Compare price change and relative volume as descriptive signals; neither imposes an entry threshold."),
+    ("stocks", "DR-24", "A gap or break of a prior high is a candidate momentum hypothesis to test against subsequent fills."),
+    ("stocks", "DR-25", "A price impulse followed by a pullback and renewed buying is a candidate continuation setup."),
+    ("stocks", "RG-17", "VWAP describes price relative to volume-weighted trading; assess it with the other observed signals."),
+    ("crypto", "RG-14", "Measure the time horizon of a crypto signal. Results over days do not establish an edge over seconds."),
+)
 
 
 class HandbookError(ValueError):
@@ -162,6 +176,29 @@ def _load_cached(path: str) -> Handbook:
 def load_handbook(path: str | Path | None = None) -> Handbook:
     """Load and validate the handbook. Cached per path; the file is read-only."""
     return _load_cached(str(path or HANDBOOK_PATH))
+
+
+def exploration_handbook_context(market: str) -> dict[str, Any]:
+    """Versioned, source-linked signal concepts under the current paper mandate.
+
+    The legacy handbook also describes older fixed limits. They are deliberately
+    not instructions for exploration. A strategy can test an idea with no prior
+    wins; examples and sample counts describe evidence, not order eligibility.
+    """
+    if market not in {"stocks", "crypto"}:
+        raise HandbookError("unknown exploration market")
+    book = load_handbook()
+    concepts = []
+    for applies, reference, concept in _EXPLORATION_CONCEPTS:
+        if applies not in {"all", market}:
+            continue
+        rule = book.rule(reference)
+        concepts.append({"concept": concept, "handbook_rule": reference,
+                         "sources": [dict(book.sources[source]) for source in rule.sources]})
+    return {"version": EXPLORATION_KNOWLEDGE_VERSION, "handbook_version": book.version,
+            "handbook_digest": book.digest, "market": market,
+            "purpose": "Hypotheses and measurement guidance for paper experiments; no entry thresholds.",
+            "concepts": concepts}
 
 
 _STATUS_LABEL = {"enforced": "enforced in code", "enforced_stricter": "code is stricter",

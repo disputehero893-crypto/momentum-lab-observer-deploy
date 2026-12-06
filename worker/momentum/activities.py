@@ -50,7 +50,7 @@ from typing import Any
 
 from .alpaca import BrokerError
 from .config import SYMBOL
-from .paper_risk import CRYPTO_PAPER_PAIRS
+from .crypto_discovery import is_usd_crypto_pair
 
 LOG = logging.getLogger("momentum.accounting")
 
@@ -68,13 +68,27 @@ _CORRECTION_TYPES = {"trade_correct", "trade_bust", "correction", "correct", "bu
 NON_EQUITY_SEGREGATION_RULE = "crypto_paper_pair_segregated_v1"
 SEGREGATED_KIND = "segregated_non_equity"
 # Alpaca reports crypto activity symbols as either "BTC/USD" or "BTCUSD".
-_CRYPTO_SYMBOLS = {**{pair: pair for pair in CRYPTO_PAPER_PAIRS},
-                   **{pair.replace("/", ""): pair for pair in CRYPTO_PAPER_PAIRS}}
+_LEGACY_CRYPTO_SYMBOLS = {
+    "BTCUSD": "BTC/USD", "ETHUSD": "ETH/USD", "SOLUSD": "SOL/USD",
+}
 
 
-def crypto_paper_pair(symbol):
-    """Return the reviewed crypto pair for an activity/position symbol, else None."""
-    return _CRYPTO_SYMBOLS.get(symbol) if isinstance(symbol, str) else None
+def _legacy_usd_pair(symbol):
+    if not isinstance(symbol, str) or not symbol.endswith("USD") or "/" in symbol:
+        return None
+    pair = symbol[:-3] + "/USD"
+    return pair if is_usd_crypto_pair(pair) else None
+
+
+def crypto_paper_pair(symbol, *, asset_class=None):
+    """Require broker asset identity for new, otherwise ambiguous slashless symbols."""
+    if not isinstance(symbol, str) or (asset_class is not None and asset_class != "crypto"):
+        return None
+    if is_usd_crypto_pair(symbol):
+        return symbol
+    if asset_class == "crypto":
+        return _legacy_usd_pair(symbol)
+    return _LEGACY_CRYPTO_SYMBOLS.get(symbol)
 
 
 class ActivityImportError(BrokerError):
@@ -219,7 +233,7 @@ class ActivityObservation:
         return result
 
 
-def normalize_activity(row):
+def normalize_activity(row, *, order_identity=None):
     """Normalize one observation; unsupported/correcting rows remain visible.
 
     No order cumulative quantity is interpreted as a new fill, no cash deposit
@@ -250,11 +264,27 @@ def normalize_activity(row):
         if not isinstance(row.get("type"), str) or row["type"] not in {"fill", "partial_fill"}:
             return ActivityObservation(source_id, activity_type, "unsupported", digest, None,
                                        ("unsupported_fill_execution_type",))
-        pair = crypto_paper_pair(row.get("symbol"))
-        if row.get("asset_class") == "crypto" or pair is not None:
+        asset_class = row.get("asset_class")
+        if asset_class not in (None, "crypto") and is_usd_crypto_pair(row.get("symbol")):
+            return ActivityObservation(source_id, activity_type, "unsupported", digest, None,
+                                       ("non_equity_asset_class_conflict",))
+        pair = crypto_paper_pair(row.get("symbol"), asset_class=asset_class)
+        legacy = _legacy_usd_pair(row.get("symbol"))
+        if legacy is not None and pair is None and asset_class is None:
+            order = order_identity if isinstance(order_identity, dict) else {}
+            order_id = row.get("order_id")
+            matches = (isinstance(order_id, str) and bool(order_id) and order.get("id") == order_id
+                       and order.get("side") == row.get("side"))
+            if (matches and order.get("asset_class") == "crypto"
+                    and crypto_paper_pair(order.get("symbol"), asset_class="crypto") == legacy):
+                pair = legacy
+            elif not (matches and order.get("asset_class") == "us_equity" and order.get("symbol") == row["symbol"]):
+                return ActivityObservation(source_id, activity_type, "unsupported", digest, None,
+                                           ("ambiguous_slashless_fill_requires_order_identity",))
+        if asset_class == "crypto" or pair is not None:
             return _segregate_crypto(row, source_id, activity_type, digest, pair)
         if (not isinstance(row.get("symbol"), str) or not SYMBOL.fullmatch(row["symbol"])
-                or row.get("asset_class", "us_equity") != "us_equity"
+                or asset_class not in (None, "us_equity")
                 or not isinstance(row.get("side"), str) or row["side"] not in {"buy", "sell"}):
             return ActivityObservation(source_id, activity_type, "unsupported", digest, None,
                                        ("unsupported_fill_asset_or_side",))
@@ -272,6 +302,9 @@ def normalize_activity(row):
                   "side": row["side"], "quantity": quantity, "price": price,
                   "order_id": _identifier(row.get("order_id"), "activity_order_id")}
         return ActivityObservation(source_id, activity_type, "fill", digest, record)
+    if activity_type == "FEE" and row.get("asset_class") == "crypto":
+        return _segregate_crypto(row, source_id, activity_type, digest,
+                                 crypto_paper_pair(row.get("symbol"), asset_class="crypto"))
     if activity_type == "FEE":
         day = _reported_date(row.get("date"))
         cash_change = _number(row.get("net_amount"))
@@ -281,7 +314,7 @@ def normalize_activity(row):
         return ActivityObservation(source_id, activity_type, "fee", digest, record,
                                    (), day, cash_change)
     if activity_type == "CFEE":
-        pair = crypto_paper_pair(row.get("symbol"))
+        pair = crypto_paper_pair(row.get("symbol"), asset_class=row.get("asset_class", "crypto"))
         if pair is None:
             return ActivityObservation(source_id, activity_type, "unsupported", digest, None,
                                        ("unattributed_non_equity_fee",))
@@ -302,7 +335,7 @@ def _segregate_crypto(row, source_id, activity_type, digest, pair):
     if pair is None:
         return ActivityObservation(source_id, activity_type, "unsupported", digest, None,
                                    ("unreviewed_non_equity_asset",))
-    if row.get("asset_class", "crypto") != "crypto":
+    if row.get("asset_class") not in (None, "crypto"):
         # A reviewed crypto symbol tagged as another asset class is ambiguous.
         return ActivityObservation(source_id, activity_type, "unsupported", digest, None,
                                    ("non_equity_asset_class_conflict",))
@@ -360,6 +393,7 @@ def fetch_activities(client, *, account_id, after, until, max_pages=100,
     blockers = set()
     last_fill_ns = None
     pages = 0
+    order_identities = {}
     while pages < max_pages:
         if elapsed_clock() - started >= max_elapsed_seconds:
             raise ActivityImportError("activities_scan_deadline_exceeded")
@@ -417,7 +451,20 @@ def fetch_activities(client, *, account_id, after, until, max_pages=100,
         for row in page:
             if "account_id" in row and row["account_id"] != account_id:
                 raise ActivityImportError("activity_account_identity_mismatch")
-            observation = normalize_activity(row)
+            order = None
+            if (row.get("activity_type") == "FILL" and row.get("asset_class") is None
+                    and _legacy_usd_pair(row.get("symbol")) and not crypto_paper_pair(row.get("symbol"))):
+                order_id = row.get("order_id")
+                if isinstance(order_id, str) and len(order_identities) < max_records:
+                    if order_id not in order_identities:
+                        try:
+                            order_identities[order_id] = client.activity_order_identity(order_id)
+                        except (AttributeError, BrokerError):
+                            order_identities[order_id] = None
+                        if elapsed_clock() - started >= max_elapsed_seconds:
+                            raise ActivityImportError("activities_scan_deadline_exceeded")
+                    order = order_identities.get(order_id)
+            observation = normalize_activity(row, order_identity=order)
             if observation.source_id in seen:
                 code = ("activity_identity_content_conflict" if seen[observation.source_id] != observation.source_fingerprint
                         else "repeated_activity_id_or_cursor")

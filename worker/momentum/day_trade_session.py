@@ -20,7 +20,9 @@ but with its own scope (the way #65 segregates crypto):
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import sqlite3
+import uuid
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable
@@ -37,6 +39,21 @@ REQUESTED = EVENT_PREFIX + "_order_requested"
 TERMINAL = {"filled", "canceled", "expired", "rejected", "replaced"}
 MAX_SYMBOLS = 9                    # one bounded bar request per cycle (API max 10)
 SCAN_INTERVAL_SECONDS = 60.0
+CANDLE_JOURNAL_RUN = "paper-candles"
+CANDLE_JOURNAL_EVENT = "paper_candle_decisions"
+_SUBMISSION_REFUSALS = {
+    "after_entry_cutoff": "after_entry_cutoff",
+    "complete_current_session_pnl_and_fee_ledger_missing": "session_ledger_stale_before_submit",
+    "Quote stale before order submission": "quote_stale_before_submit",
+    "Intention stale before order submission": "intent_stale_before_submit",
+    "A fresh paper risk approval is required": "risk_approval_stale_before_submit",
+    "Paper equity slot is already occupied": "equity_slot_occupied",
+    "An earlier paper equity buy is unresolved": "prior_equity_buy_unresolved",
+    "New entries are durably halted": "new_entries_halted",
+    "Paper execution configuration is not approved": "paper_configuration_unapproved",
+    "no_quote_for_entry": "no_quote_for_entry",
+    "no_quote_for_exit": "no_quote_for_exit",
+}
 
 
 def _whole(value) -> int:
@@ -48,7 +65,7 @@ def _whole(value) -> int:
 
 def is_crypto_row(row: dict) -> bool:
     symbol = row.get("symbol")
-    return (row.get("asset_class") == "crypto" or crypto_paper_pair(symbol) is not None
+    return (row.get("asset_class") == "crypto" or crypto_paper_pair(symbol, asset_class=row.get("asset_class")) is not None
             or (isinstance(symbol, str) and "/" in symbol))
 
 
@@ -97,7 +114,7 @@ def foreign_filter(watchlist, claims: tuple[frozenset, frozenset]):
 
 # Fields we may keep from a scan_log row. Headlines, news text and raw provider
 # payloads stay out of paper_events (tickers, score, reasons, timestamp only).
-_SCAN_SCORE_KEYS = ("rank", "iex_pace_rvol", "iex_rvol_raw", "float_shares", "fresh_catalyst")
+_SCAN_SCORE_KEYS = ("rank", "iex_pace_rvol", "iex_rvol_raw", "float_shares", "float_evidence", "fresh_catalyst")
 _MAX_SCAN_ROWS = 50
 
 
@@ -140,7 +157,7 @@ def scanner_picks_payload(scan_log, *, scanned_at, profile) -> dict:
 
 class DayTradeEquitySession:
     def __init__(self, config, provider, journal, *, providers=None, engine=None, clock=None,
-                 execution_guard: Callable[[], bool] | None = None, env=None):
+                 execution_guard: Callable[[], bool] | None = None, env=None, advisor=None):
         from .day_trade_data import build_provider_set
         from .risk import RiskConfig
         self.config = config
@@ -148,10 +165,14 @@ class DayTradeEquitySession:
         self.journal = journal
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.execution_guard = execution_guard or (lambda: True)
+        self.advisor = advisor
         self.profile = config.day_trade_profile
-        self.params = CandleIexV1Params()
+        self.exploration = getattr(config, "paper_exploration_enabled", False)
+        self.params = CandleIexV1Params(paper_exploration_enabled=self.exploration)
         self.risk_config = RiskConfig(**config.risk_overrides)
-        self.providers = providers if providers is not None else build_provider_set(os.environ if env is None else env)
+        self.providers = providers if providers is not None else build_provider_set(
+            os.environ if env is None else env, float_facts=config.day_trade_float_facts,
+            float_mode=config.day_trade_float_mode, sec_user_agent=config.sec_edgar_user_agent)
         self.engine = engine or SmallCapCandlePatternsIexV1(self.risk_config, self.providers,
                                                             data_feed=config.data_feed, params=self.params)
         self.scope = DayTradeScope(PROFILE_ID, self.params.config_id, frozenset(config.watchlist))
@@ -191,11 +212,21 @@ class DayTradeEquitySession:
                 scanner_status = {"last_skip": raw.get("last_skip"), "last_error": raw.get("last_error")}
             except Exception:
                 scanner_status = {"last_skip": None, "last_error": "status_unavailable"}
+        float_provider = getattr(getattr(eng, "providers", None), "float_provider", None)
+        float_status = {}
+        if callable(getattr(float_provider, "status", None)):
+            try:
+                raw = float_provider.status()
+                float_status = {key: raw[key] for key in (
+                    "provider", "configured_symbols", "fallback_configured", "last_skip", "last_error",
+                    "skip_reasons") if key in raw}
+            except Exception:
+                float_status = {"last_error": "status_unavailable"}
         return plain({"last_scan_at": self._last_scan.isoformat() if self._last_scan else None,
                       "scanned_symbols": len(scan_log),
                       "candidates": len(getattr(eng, "candidates", {}) or {}),
                       "gate_rejections": dict(sorted(reasons.items(), key=lambda item: (-item[1], item[0]))[:8]),
-                      "scanner": scanner_status})
+                      "scanner": scanner_status, "float_provider": float_status})
 
     def take_scan_event(self) -> dict | None:
         """One-shot scanner snapshot for paper_events. Never part of /health."""
@@ -247,7 +278,7 @@ class DayTradeEquitySession:
                 return
         except (RuntimeError, ValueError, TypeError, KeyError, OSError):
             return
-        self.engine.clock = SessionClock.for_day(self._day, close)
+        self.engine.clock = SessionClock.for_day(self._day, close, paper_exploration_enabled=self.exploration)
         self._trading_day = True
 
     # ---- reconcile (own scope only) ----------------------------------------------
@@ -384,15 +415,19 @@ class DayTradeEquitySession:
         open_utc = datetime.combine(self._day, time(9, 30), NY).astimezone(timezone.utc)
         for symbol in new:
             rows = self.provider.bars(symbol, open_utc.isoformat(), (minute - timedelta(microseconds=1)).isoformat())
-            out.extend(DTBar.from_mapping(symbol, {**r, "received_at": now}) for r in rows or [])
+            received = self.clock()
+            out.extend(DTBar.from_mapping(symbol, {**r, "received_at": received}) for r in rows or [])
             self._loaded.add(symbol)
         recent = [s for s in symbols if s not in new]
         if recent:
             page = self.provider.observation_bars(recent, timeframe="1Min", start=minute - timedelta(minutes=9),
                                                   end=minute - timedelta(microseconds=1))
+            if not isinstance(page, dict) or page.get("next_page_token"):
+                raise ValueError("Incomplete recent bars")
+            received = self.clock()
             for symbol, rows in ((page or {}).get("bars") or {}).items():
                 if symbol in recent:
-                    out.extend(DTBar.from_mapping(symbol, {**r, "received_at": now}) for r in rows or [])
+                    out.extend(DTBar.from_mapping(symbol, {**r, "received_at": received}) for r in rows or [])
         fresh = []
         for bar in sorted(out, key=lambda b: (b.symbol, b.start)):
             if bar.end > now or bar.start <= self._last_bar.get(bar.symbol, datetime.min.replace(tzinfo=timezone.utc)):
@@ -400,6 +435,37 @@ class DayTradeEquitySession:
             self._last_bar[bar.symbol] = bar.start
             fresh.append(bar)
         return fresh
+
+    def _journal_candle_decisions(self, observed, actions, entry_blockers):
+        """Write one bounded batch so Supabase delivery can resume after a restart."""
+        if not observed:
+            return True
+        rows = []
+        for bar, decision in observed:
+            intent = decision.intent or {}
+            action = actions.get(id(decision)) or {}
+            metrics = decision.metrics
+            rows.append({
+                "symbol": bar.symbol,
+                "timeframe": metrics.get("timeframe", intent.get("timeframe", "1m")),
+                "bar_start": metrics.get("bar_start", bar.start.isoformat()),
+                "bar_end": metrics.get("bar_end", bar.end.isoformat()),
+                "received_at": metrics.get("bar_received_at", bar.received_at.isoformat() if bar.received_at else None),
+                "accepted": decision.accepted, "reasons": list(decision.reasons),
+                "pattern_reasons": metrics.get("reasons") if decision.reasons[:1] == ("no_pattern",) else None,
+                "side": intent.get("side"), "pattern": intent.get("pattern"),
+                "submitted": action.get("submitted") is True,
+                "risk_reason": action.get("paper_intent_reason"),
+                "outcome": ("submitted" if action.get("submitted") else action.get("skipped") or
+                            action.get("error_code") or ("no_submission" if decision.accepted else "rejected")),
+                "entry_blockers": entry_blockers if intent.get("side") == "buy" else [],
+            })
+        # Paper order submission is independent of cloud telemetry delivery.
+        # Preserve the disk reserve used by other observation writes.
+        batch_id = uuid.uuid4().hex
+        return self.journal.append_sampled(CANDLE_JOURNAL_RUN, CANDLE_JOURNAL_EVENT,
+            plain({"profile": self.profile, "decisions": rows}), key="candle-batch:" + batch_id,
+            timestamp=self.clock().isoformat(), signature=batch_id) is not None
 
     # ---- risk screen -------------------------------------------------------------
     def _screen(self, intent, quote, evidence, ledger) -> tuple[bool, str]:
@@ -442,6 +508,8 @@ class DayTradeEquitySession:
                 return False, "paper_intent_screen_failed"
             caps = self.engine.caps
             planned_loss = qty * (price - stop + cost_allowance(price, caps.cost_floor))
+            if planned_loss > caps.per_trade_risk:
+                return False, "per_trade_risk_exceeded"
             if planned_loss > caps.daily_loss + net_pnl:
                 return False, "daily_loss_remaining_insufficient"
             return approved, reason
@@ -449,6 +517,104 @@ class DayTradeEquitySession:
             return False, "paper_intent_screen_failed"
 
     # ---- cycle -------------------------------------------------------------------
+    def _note_candidate(self, intent, *, submitted, outcome):
+        if not self.exploration or self.advisor is None:
+            return
+        try:
+            self.advisor.note_candidate(
+                intent.get("source", "rules"), intent, self.advisor.signal(intent.get("symbol")),
+                submitted=submitted, outcome=outcome)
+        except Exception:
+            pass
+
+    def _learning_feedback(self, evidence, ledger, ledger_ok):
+        ai = self.advisor
+        if ai is None or evidence.get("errors"):
+            return
+        records = []
+        for cid, request, order, qty, price in evidence.get("fills", []):
+            if qty <= 0:
+                continue
+            intent = request.get("intent") or {}
+            records.append({**order, "broker_order_id": order.get("id"),
+                            "client_order_id": cid, "asset_class": "us_equity",
+                            "filled_qty": str(qty), "filled_avg_price": str(price),
+                            "intent": intent,
+                            "setup_id": intent.get("setup_id"),
+                            "decision_id": intent.get("decision_id", intent.get("setup_id")),
+                            "source": intent.get("source", "rules")})
+        try:
+            ai.record_confirmed_fills(records)
+            if ledger_ok:
+                ai.record_accounting_snapshot(ledger)
+        except Exception:
+            pass  # A feedback transport failure cannot invalidate broker fills.
+
+    def _ai_decisions(self, now, decisions, observed):
+        """Let the shared Gemini advisor contribute to the scanner-owned stocks."""
+        ai = self.advisor
+        if not self.exploration or ai is None or not getattr(ai, "enabled", False):
+            return decisions
+        from .candle_patterns import PatternSignal
+        items, contexts = [], {}
+        symbols = sorted(set(self.engine.candidates) | set(self.engine.positions))
+        for symbol in symbols:
+            series = self.engine.series.get((symbol, "1m"))
+            if series is None or not series.bars:
+                continue
+            quote = self._quote(symbol)
+            if quote is None:
+                continue
+            bars = [plain({"start": b.start, "open": b.open, "high": b.high,
+                           "low": b.low, "close": b.close, "volume": b.volume})
+                    for b in series.bars]
+            items.append((symbol, bars, {"bid": quote["bid"], "ask": quote["ask"], "as_of": now.isoformat()}))
+            contexts[symbol] = (series, quote)
+        try:
+            ai.start_reads(items)
+            ai.wait()
+        except Exception:
+            return decisions
+        for symbol, (series, quote) in contexts.items():
+            try:
+                signal = ai.signal(symbol)
+                if signal is None or signal.status != "ok" or signal.symbol != symbol:
+                    continue
+                if signal.call == "sell" and symbol in self.engine.positions:
+                    if not any(d.accepted and (d.intent or {}).get("symbol") == symbol
+                               and (d.intent or {}).get("side") == "sell" for d in decisions):
+                        decisions.append(self.engine._exit(symbol, self.engine.positions[symbol]["qty"],
+                                                           "gemini_sell_signal", Decimal(quote["bid"])))
+                    continue
+                if signal.call != "buy":
+                    continue
+                existing = next((d for d in decisions if d.accepted and (d.intent or {}).get("symbol") == symbol
+                                 and (d.intent or {}).get("side") == "buy"), None)
+                if existing is not None:
+                    tagged = replace(existing,
+                        intent={**existing.intent, "source": "confluence", "ai_signal": signal.to_dict()})
+                    decisions[decisions.index(existing)] = tagged
+                    for index, (bar, decision) in enumerate(observed):
+                        if decision is existing:
+                            observed[index] = (bar, tagged)
+                            break
+                    continue
+                if symbol in self.engine.positions or symbol in self.engine.pending:
+                    continue
+                bar = series.bars[-1]
+                low = min(min(b.low for b in series.bars[-5:]), Decimal(quote["bid"]))
+                pattern = PatternSignal("gemini_" + str(signal.pattern or "movement"), "1m", len(series) - 1,
+                                        Decimal(quote["ask"]), low, (), {"ai_reason": signal.reason})
+                decision = self.engine.admit(pattern, bar)
+                if decision.accepted:
+                    decision = replace(decision, intent={**decision.intent, "source": "ai",
+                                                         "ai_signal": signal.to_dict()})
+                decisions.append(decision)
+                observed.append((bar, decision))
+            except Exception:
+                continue
+        return decisions
+
     def cycle(self, *, execute: bool, session_ledger: dict | None, allow_entries: bool = True) -> dict:
         status = {"profile": self.profile, "active": False, "execute": bool(execute), "blockers": list(self.blockers),
                   "actions": [], "decisions": [], "exit_fills": [], "errors": [], "orders_submitted": 0}
@@ -467,6 +633,13 @@ class DayTradeEquitySession:
         reconciled = not evidence["errors"]
         if reconciled:
             self._apply_fills(evidence)
+            if self.exploration:
+                try:
+                    account = self.provider.account()
+                    self.engine.set_paper_account(equity=account["equity"], buying_power=account["buying_power"])
+                except (RuntimeError, ValueError, TypeError, KeyError, ArithmeticError):
+                    status["errors"].append("paper_account_budget_unavailable")
+                    reconciled = False
             # Log a terminal order's confirmed cumulative fill once, including
             # any executed shares of an order later canceled or expired.
             status["exit_fills"] = [
@@ -484,12 +657,13 @@ class DayTradeEquitySession:
                     "symbol": symbol, "side": "sell", "action": "exit", "qty": pos["qty"], "reason": "orphan_flatten",
                     "pattern": "unknown", "mode": "paper", "profile": PROFILE_ID}, profile=PROFILE_ID))
         ledger_ok = paper_session_ledger_valid(session_ledger, now)
+        self._learning_feedback(evidence, session_ledger, ledger_ok)
         control = self.journal.kill_switch()
         halted = bool(control.get("enabled")) or not allow_entries
         engine_ok = self._trading_day is True and self.engine.clock.in_regular_session(now)
         if self._trading_day is None:
             status["errors"].append("day_trade_calendar_unavailable")
-        decisions = []
+        decisions, observed = [], []
         if engine_ok and not self.engine.clock.must_flatten(now):
             entry_time = self.engine.clock.entries_allowed(now)
             if entry_time and (self._last_scan is None
@@ -504,13 +678,20 @@ class DayTradeEquitySession:
                     status["errors"].append("day_trade_scanner_failed")
             symbols = sorted(self.engine.positions)
             if entry_time:
-                symbols.extend(s for s in sorted(self.engine.candidates)
+                ranked = sorted(self.engine.candidates, key=lambda symbol: (
+                    getattr(self.engine.candidates[symbol], "rank", None) or 10_000, symbol))
+                symbols.extend(s for s in ranked
                                if s not in self.engine.positions and self.scope.allows(s))
             try:
-                for bar in self._bars(symbols[:MAX_SYMBOLS], now):
-                    decisions.extend(self.engine.on_bar(bar))
+                selected = symbols if self.exploration else symbols[:MAX_SYMBOLS]
+                for offset in range(0, len(selected), MAX_SYMBOLS):
+                    for bar in self._bars(selected[offset:offset + MAX_SYMBOLS], now):
+                        evaluated = self.engine.on_bar(bar)
+                        decisions.extend(evaluated)
+                        observed.extend((bar, decision) for decision in evaluated)
             except Exception:
                 status["errors"].append("day_trade_bars_failed")
+            decisions = self._ai_decisions(now, decisions, observed)
         marks = {}
         for symbol in list(self.engine.positions):
             try:
@@ -521,9 +702,12 @@ class DayTradeEquitySession:
                 pass
         management_at = self.clock()
         force_flatten = self.engine.clock.must_flatten(management_at)
+        candle_actions = {}
         if force_flatten:
             # The cutoff can arrive during a bar or quote read. Replace candle
             # exits with the full-position instructions from manage().
+            candle_actions.update((id(d), {"skipped": "superseded_by_session_flatten"})
+                                  for d in decisions if (d.intent or {}).get("side") == "sell")
             decisions = [d for d in decisions if (d.intent or {}).get("side") != "sell"]
         decisions.extend(self.engine.manage(management_at, marks))
         # Between 1-minute bars the stop is also watched on the live bid.
@@ -534,6 +718,15 @@ class DayTradeEquitySession:
                                                    "breakeven_stop" if pos["partial_done"] else "stop", pos["stop"]))
         decisions.extend(orphans)
         status["active"] = bool(execute and reconciled and ledger_ok and engine_ok)
+        entry_blockers = [reason for blocked, reason in (
+            (not execute, "stock_paper_execution_not_armed"),
+            (not ledger_ok, "session_ledger_incomplete"),
+            (not reconciled, "paper_position_not_reconciled"),
+            (halted, "new_entries_halted"),
+            (not engine_ok, "outside_regular_session"),
+            (engine_ok and not self.engine.clock.entries_allowed(management_at), "after_entry_cutoff"),
+        ) if blocked]
+        status["entry_blockers"] = sorted(set(entry_blockers + status["errors"]))
         status["decisions"] = [plain({"accepted": d.accepted, "reasons": list(d.reasons),
                                       "symbol": (d.intent or {}).get("symbol") or d.metrics.get("symbol"),
                                       **({"pattern_reasons": d.metrics["reasons"]} if d.reasons[:1] == ("no_pattern",)
@@ -605,9 +798,13 @@ class DayTradeEquitySession:
                                  "observed_at": self.clock().isoformat(), "feed": self.config.data_feed,
                                  "reason": intent.get("reason"), "pattern": intent.get("pattern"), "paper_only": True,
                                  "live_enabled": False}
+                        if self.exploration:
+                            order["source"] = "ai" if intent.get("reason") == "gemini_sell_signal" else "rules"
+                            self._note_candidate(order, submitted=False, outcome="exit_intent")
                         submitted = self.provider.submit(
                             order, self.journal, run_id, quote=quote, guard=guard("sell"), scope=self.scope)
                         action["submitted"] = True
+                        self._note_candidate(order, submitted=True, outcome="exit_intent")
                         if submitted.get("status") != "rejected":
                             action["client_order_id"] = submitted.get("client_order_id")
                             action["qty"] = qty
@@ -627,15 +824,28 @@ class DayTradeEquitySession:
                         approved, reason = self._screen(intent, quote, evidence, session_ledger)
                         action["paper_intent_reason"] = reason
                         if approved:
+                            self._note_candidate(intent, submitted=False, outcome="entry_intent")
                             self.provider.submit(intent, self.journal, run_id, quote=quote, guard=guard("buy"),
                                                  scope=self.scope)
                             action["submitted"] = True
                             status["orders_submitted"] += 1
             except Exception as exc:
                 action["error"] = str(exc)[:120] if isinstance(exc, PaperDisabled) else type(exc).__name__
+                action["error_code"] = (_SUBMISSION_REFUSALS.get(str(exc), "submission_refused")
+                                        if isinstance(exc, PaperDisabled) else "submission_failed")
             if action["kind"] == "day_trade_entry" and not action["submitted"]:
                 self.engine.pending.pop(sym, None)  # never hold a slot for an order that was not sent
+            if action["kind"] == "day_trade_entry":
+                self._note_candidate(intent, submitted=action["submitted"],
+                                     outcome="entry_intent" if action["submitted"] else "entry_not_submitted")
             status["actions"].append(action)
+            candle_actions[id(decision)] = action
+        status["candle_decisions"] = len(observed)
+        try:
+            if not self._journal_candle_decisions(observed, candle_actions, status["entry_blockers"]):
+                status["errors"].append("candle_decision_journal_unavailable")
+        except (sqlite3.Error, OSError):
+            status["errors"].append("candle_decision_journal_unavailable")
         status["errors"] = sorted(set(status["errors"]))
         status["diagnostics"] = {k: v for k, v in self.engine.diagnostics().items() if k != "scan"}
         self.last_status = status

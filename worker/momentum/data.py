@@ -15,6 +15,7 @@ class SnapshotBuilder:
     def __init__(self, client, config, *, clock=None):
         self.client = client
         self.config = config
+        self.exploration = getattr(config, "paper_exploration_enabled", False)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._calendar_cache = None
         self._history_cache = {}
@@ -82,6 +83,16 @@ class SnapshotBuilder:
         """
         at = self.clock()
         completed_until = at.replace(second=0, microsecond=0)
+        if self.exploration:
+            self._exploration_calendar(at)
+            for symbol in self.config.watchlist:
+                try:
+                    self._exploration_history(symbol, at, completed_until)
+                except (BrokerError, ValueError, TypeError, KeyError, ArithmeticError):
+                    # One unavailable symbol cannot suppress all other prices.
+                    # build_watchlist retries and returns explicit per-symbol evidence.
+                    continue
+            return completed_until
         prior_sessions = self._prior_sessions(at)
         self._metadata()
         first_date = datetime.fromisoformat(prior_sessions[0]).replace(hour=4, tzinfo=NY)
@@ -122,6 +133,8 @@ class SnapshotBuilder:
         return rows[-int(limit):]
 
     def build_watchlist(self):
+        if self.exploration:
+            return self._build_exploration_watchlist()
         at = self.clock()
         completed_until = at.replace(second=0, microsecond=0)
         prior_sessions = self._prior_sessions(at)
@@ -199,5 +212,95 @@ class SnapshotBuilder:
                                  "timestamp": trade.get("t"), "received_at": stamp, "feed": self.config.data_feed}
             if previous.get("c") is not None:
                 row["facts"]["previous_close"] = str(previous["c"])
+        return result
+
+    def _exploration_calendar(self, now):
+        """Only today's broker calendar is needed for the exploration signals."""
+        day = now.astimezone(NY).date()
+        if self._calendar_cache and self._calendar_cache[0] == day:
+            return self._calendar_cache[2]
+        records = self.client.calendar(day.isoformat(), day.isoformat())
+        if not isinstance(records, list):
+            raise BrokerError("Invalid current-session calendar")
+        trading = any(isinstance(row, dict) and row.get("date") == day.isoformat() for row in records)
+        self._calendar_cache = (day, [], trading)
+        return trading
+
+    def _exploration_history(self, symbol, at, completed_until):
+        key = (symbol, self.config.data_feed, completed_until.isoformat())
+        if key in self._history_cache:
+            return self._history_cache[key]
+        day = at.astimezone(NY).date()
+        begin = datetime.combine(day, datetime.min.time().replace(hour=9, minute=30), tzinfo=NY).astimezone(timezone.utc)
+        if completed_until <= begin:
+            history = []
+        else:
+            history = self.client.bars(symbol, begin.isoformat(),
+                                       (completed_until - timedelta(microseconds=1)).isoformat())
+            if not isinstance(history, list):
+                raise BrokerError("Invalid current-session bar response")
+            history = [bar for bar in history if begin <= parse_time(bar["t"])
+                       and parse_time(bar["t"]) + timedelta(minutes=1) <= completed_until]
+        self._history_cache = {k: v for k, v in self._history_cache.items() if k[0] != symbol}
+        self._history_cache[key] = (history, self.clock().isoformat())
+        return self._history_cache[key]
+
+    def _build_exploration_watchlist(self):
+        """Build real price/bar observations without unused historic prerequisites.
+
+        No prior-session RVOL, float file or same-clock median is required by
+        the exploration strategy or Gemini. Failed intraday histories remain
+        visibly missing for that symbol; current quotes still support exits.
+        """
+        from .models import Bar
+        at = self.clock()
+        completed_until = at.replace(second=0, microsecond=0)
+        trading = self._exploration_calendar(at)
+        today = at.astimezone(NY).date().isoformat()
+        result = []
+        for symbol in self.config.watchlist:
+            errors, bars = [], []
+            try:
+                history, received = self._exploration_history(symbol, at, completed_until)
+                for raw in history:
+                    start = parse_time(raw["t"])
+                    row = {"start": start.isoformat(), "open": str(raw["o"]), "high": str(raw["h"]),
+                           "low": str(raw["l"]), "close": str(raw["c"]), "volume": str(raw["v"]),
+                           "feed": self.config.data_feed, "complete": True, "available_at": received,
+                           "bar_end": (start + timedelta(minutes=1)).isoformat(),
+                           "observed_received_at": received}
+                    Bar.from_dict(row, self.config.data_feed)
+                    bars.append(row)
+            except (BrokerError, ValueError, TypeError, KeyError, ArithmeticError):
+                bars = []
+                errors.append("intraday_bars_unavailable_or_invalid")
+            result.append({"symbol": symbol, "mode": "paper", "feed": self.config.data_feed,
+                           "session": {"date": today, "is_trading_day": trading,
+                                       "source": "Alpaca exchange calendar"},
+                           "bars": sorted(bars, key=lambda row: row["start"]), "facts": {},
+                           "observation_errors": errors,
+                           "provenance": {"mode": "paper", "market_data": "Alpaca " + self.config.data_feed,
+                                          "historical_adjustment": "raw", "synthetic": False}})
+        if not result:
+            return []
+        raw_snapshots = self.client.snapshots(self.config.watchlist)
+        if not isinstance(raw_snapshots, dict):
+            raise BrokerError("Invalid current equity snapshot response")
+        stamp = self.clock().isoformat()
+        for row in result:
+            raw = raw_snapshots.get(row["symbol"]) or {}
+            if not isinstance(raw, dict):
+                raw = {}
+            quote, trade = raw.get("latestQuote") or {}, raw.get("latestTrade") or {}
+            quote = quote if isinstance(quote, dict) else {}
+            trade = trade if isinstance(trade, dict) else {}
+            if not quote:
+                row["observation_errors"].append("current_quote_unavailable")
+            row["now"] = stamp
+            row["quote"] = {"symbol": row["symbol"], "bid": str(quote["bp"]) if "bp" in quote else None,
+                            "ask": str(quote["ap"]) if "ap" in quote else None,
+                            "timestamp": quote.get("t"), "received_at": stamp, "feed": self.config.data_feed}
+            row["last_trade"] = {"symbol": row["symbol"], "price": str(trade["p"]) if "p" in trade else None,
+                                 "timestamp": trade.get("t"), "received_at": stamp, "feed": self.config.data_feed}
         return result
 

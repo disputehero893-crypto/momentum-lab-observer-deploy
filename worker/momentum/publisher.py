@@ -10,7 +10,7 @@ import math
 import re
 import uuid
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
 from .alpaca import NoRedirect
@@ -20,8 +20,11 @@ from .strategy import StrategyConfig, load_strategy
 from .strategy_review import build_strategy_review
 from .price_history import sanitize_price_history
 from .crypto_observation import sanitize_crypto_watch
+from .crypto_orphans import RECONCILE_KIND, SCHEMA_MISSING
 from .forex_observation import sanitize_forex_watch
-from .resume import RESUME_KIND, REFUSALS, control_report, config_report, safe_reason
+from .resume import (CRYPTO_EXIT_EVENT, CRYPTO_EXIT_RESUME_KIND, RESUME_KIND, REFUSALS,
+                     authorize_crypto_exits, config_report, control_report, crypto_exits_permitted,
+                     safe_reason)
 
 
 UTC = timezone.utc
@@ -51,6 +54,7 @@ ERROR_MESSAGES = {
     "command_invalid": "Invalid command channel response; execution blocked for this cycle",
     "command_ack_unconfirmed": "Local halt is durable; cloud acknowledgment could not be verified",
     "local_halt_unavailable": "Durable local halt could not be verified; stop the worker",
+    SCHEMA_MISSING: "Crypto reconciliation columns are missing",
 }
 
 
@@ -66,6 +70,31 @@ class PublisherError(RuntimeError):
 
 class _FutureCommandTimestamp(ValueError):
     pass
+
+
+def _http_error(method, url, exc):
+    """Recognize only allowlisted missing recovery columns. Never retain the response body."""
+    target = urlsplit(url)
+    query = parse_qs(target.query)
+    code = "publication_unavailable"
+    if (exc.code == 400 and method == "GET" and target.path == "/rest/v1/paper_commands"
+            and query.get("kind") == ["eq." + RECONCILE_KIND]
+            and {"request_payload", "result"} <= set(query.get("select", [""])[0].split(","))):
+        try:
+            with exc:
+                raw = exc.read(4097)
+            body = json.loads(raw, object_pairs_hook=_unique_object,
+                              parse_constant=_invalid_json_constant) if len(raw) <= 4096 else {}
+            if isinstance(body, dict) and isinstance(body.get("message"), str):
+                missing = r'"?(?:request_payload|result)"?'
+                postgres = r'column (?:(?:(?:"?public"?\.)?"?paper_commands"?|pgrst_source)\.)?'
+                if (body.get("code") == "42703" and re.fullmatch(postgres + missing + " does not exist", body["message"])) or (
+                        body.get("code") == "PGRST204" and re.fullmatch(
+                            r"Could not find the '(?:request_payload|result)' column of 'paper_commands' in the schema cache", body["message"])):
+                    code = SCHEMA_MISSING
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+            pass
+    return PublisherError(code, cause=exc, http_status=exc.code)
 
 
 def dispatch_error_detail(exc):
@@ -177,7 +206,7 @@ def build_worker_state(owner_id, instance_id, *, now, broker_verified=False,
                        data_as_of=None, data_received_at=None, halted=False,
                        error_code=None, max_data_age_seconds=2, market_watch=None,
                        allowed_symbols=(), strategy_config=None, price_history=None,
-                       crypto_watch=None, allowed_crypto_pairs=(),
+                       crypto_watch=None, allowed_crypto_pairs=(), crypto_allow_unbounded=False,
                        forex_watch=None, allowed_forex_pairs=(),
                        kill_switch=None, paper_config=None):
     """Build the existing dashboard contract from validated provider evidence.
@@ -272,11 +301,12 @@ def build_worker_state(owner_id, instance_id, *, now, broker_verified=False,
             # Digest of non-secret settings, so the owner can approve the exact value.
             "computed_hash": computed if isinstance(computed, str) and re.fullmatch(r"[0-9a-f]{64}", computed) else None,
             "blockers": sorted({safe_reason(code) for code in paper_config.get("blockers") or ()})[:20]}
-    if crypto_watch is not None and allowed_crypto_pairs:
+    if crypto_watch is not None and (allowed_crypto_pairs or crypto_allow_unbounded):
         try:
             # Strictly optional: bad crypto data cannot hide functioning equity data.
             row["payload"]["crypto_watch"] = sanitize_crypto_watch(
-                crypto_watch, allowed_pairs=allowed_crypto_pairs, now=now)
+                crypto_watch, allowed_pairs=allowed_crypto_pairs, now=now,
+                allow_unbounded=crypto_allow_unbounded)
         except (ValueError, TypeError, KeyError, ArithmeticError, UnicodeError, RecursionError):
             pass
     if forex_watch is not None and allowed_forex_pairs:
@@ -312,6 +342,8 @@ class Publisher:
         self.max_data_age_seconds = _max_data_age(config.quote_max_age_seconds)
         self.watchlist, self.data_feed = tuple(config.watchlist), config.data_feed
         self.crypto_watchlist = tuple(config.crypto_watchlist)
+        self.crypto_dynamic = getattr(config, "crypto_uses_catalog", False) is True
+        self.crypto_trading = getattr(config, "crypto_paper_execution_enabled", False) is True
         self.forex_watchlist = tuple(config.forex_watchlist)
         self.strategy_config = load_strategy(config.strategy_overrides)
         self.transport = transport or self._http
@@ -335,6 +367,8 @@ class Publisher:
                     return json.loads(body, object_pairs_hook=_unique_object, parse_constant=_invalid_json_constant)
                 except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
                     raise PublisherError("response_invalid", cause=exc) from None
+        except HTTPError as exc:
+            raise _http_error(method, url, exc) from None
         except PublisherError:
             raise
         except Exception as exc:
@@ -354,7 +388,8 @@ class Publisher:
             raise PublisherError("request_invalid")
         if table == "paper_commands":
             if params.get("owner_id") != "eq." + self.owner or params.get("kind") not in {
-                    "eq.halt_new_entries", "eq." + RESUME_KIND}:
+                    "eq.halt_new_entries", "eq." + RESUME_KIND, "eq." + CRYPTO_EXIT_RESUME_KIND,
+                    "eq." + RECONCILE_KIND}:
                 raise PublisherError("request_invalid")
         elif not isinstance(payload, dict) or payload.get("owner_id") != self.owner:
             raise PublisherError("request_invalid")
@@ -371,6 +406,8 @@ class Publisher:
             result = self.transport(method, url, headers, payload)
             _json_bytes(result, MAX_RESPONSE_BYTES, "response_too_large")
             return result
+        except HTTPError as exc:
+            raise _http_error(method, url, exc) from None
         except PublisherError:
             raise
         except Exception as exc:
@@ -391,6 +428,18 @@ class Publisher:
         if result is not None:
             raise PublisherError("response_invalid")
 
+    def _crypto_pairs(self, report):
+        if not (self.crypto_dynamic or self.crypto_trading):
+            return self.crypto_watchlist
+        from .crypto_discovery import is_usd_crypto_pair
+        # Display only. The loop validates entry symbols against its own
+        # reviewed policy and durable holdings, independently of mirrors.
+        pairs = report.get("requested_pairs") if isinstance(report, dict) else None
+        if (not isinstance(pairs, list) or not all(is_usd_crypto_pair(pair) for pair in pairs)
+                or len(set(pairs)) != len(pairs)):
+            return ()
+        return tuple(pairs)
+
     def publish_worker_state(self, *, instance_id, broker_verified=False, broker_checked_at=None,
                              data_verified=False, data_feed=None, data_as_of=None, data_received_at=None,
                              halted=False, error_code=None, max_data_age_seconds=None,
@@ -407,7 +456,8 @@ class Publisher:
                                  max_data_age_seconds=self.max_data_age_seconds if max_data_age_seconds is None
                                  else max_data_age_seconds, market_watch=market_watch, allowed_symbols=self.watchlist,
                                  strategy_config=self.strategy_config, price_history=price_history,
-                                 crypto_watch=crypto_watch, allowed_crypto_pairs=self.crypto_watchlist,
+                                 crypto_watch=crypto_watch, allowed_crypto_pairs=self._crypto_pairs(crypto_watch),
+                                 crypto_allow_unbounded=self.crypto_dynamic or self.crypto_trading,
                                  forex_watch=forex_watch, allowed_forex_pairs=self.forex_watchlist,
                                  kill_switch=kill_switch, paper_config=paper_config)
         # Preserve the expected row even if an injected transport mutates input.
@@ -517,13 +567,13 @@ class Publisher:
             acknowledged.append(command["id"])
         return acknowledged
 
-    def _resume_row(self, value, now, *, status, error=None):
+    def _resume_row(self, value, now, *, status, kind=RESUME_KIND, error=None):
         if not isinstance(value, dict) or set(value) != set(COMMAND_COLUMNS.split(",")):
             raise ValueError("Invalid resume command")
         command = {**value, "id": _uuid(value["id"]), "owner_id": _uuid(value["owner_id"]),
                    "nonce": _uuid(value["nonce"])}
         created = _time(value["created_at"])
-        if (command["owner_id"] != self.owner or command["kind"] != RESUME_KIND
+        if (command["owner_id"] != self.owner or command["kind"] != kind
                 or command["status"] != status or command["error"] != error):
             raise ValueError("Invalid resume command")
         if status == "queued":
@@ -546,34 +596,53 @@ class Publisher:
         Returns a list of (command_id, outcome) where outcome is "resumed" or a
         refusal code. Caller holds the journal's single-worker lease.
         """
+        return self._process_resumes(journal, precheck, kind=RESUME_KIND)
+
+    def process_crypto_exit_resumes(self, journal, precheck):
+        """Authorize verified held crypto exits without clearing the entry latch."""
+        return self._process_resumes(journal, precheck, kind=CRYPTO_EXIT_RESUME_KIND)
+
+    def _process_resumes(self, journal, precheck, *, kind):
+        exit_only = kind == CRYPTO_EXIT_RESUME_KIND
         try:
             raw = self.request("GET", "paper_commands", {
-                "owner_id": "eq." + self.owner, "kind": "eq." + RESUME_KIND, "status": "eq.queued",
+                "owner_id": "eq." + self.owner, "kind": "eq." + kind, "status": "eq.queued",
                 "order": "created_at.asc", "limit": "5", "select": COMMAND_COLUMNS})
             if not isinstance(raw, list) or len(raw) > 5:
                 raise ValueError
             now = _time(self.clock())
-            commands = [self._resume_row(value, now, status="queued") for value in raw]
+            commands = [self._resume_row(value, now, status="queued", kind=kind) for value in raw]
         except (PublisherError, ValueError, TypeError, KeyError):
-            return [(None, "resume_channel_unavailable")]
+            return [(None, "resume_crypto_exits_channel_unavailable" if exit_only else "resume_channel_unavailable")]
         outcomes = []
         for command in commands:
             before = control_report(journal)
             key = "resume:" + command["id"]
             try:
-                applied = journal.event_by_key("kill:" + key) is not None
+                receipt = journal.event_by_key(("crypto-exits:" if exit_only else "kill:resume:") + command["id"])
             except Exception:
-                applied = False
+                receipt = None
             # A resume already committed locally only needs its acknowledgment retried.
-            refusal = None if applied else precheck(command["_created"])
+            refusal = None if receipt else precheck(command["_created"])
             if refusal is not None and refusal not in REFUSALS:
                 refusal = "resume_check_failed"
             if refusal is None:
                 try:
-                    if not applied:
-                        journal.set_kill_switch(False, "operator_resume_entries:" + command["id"], request_id=key)
-                    if journal.kill_switch().get("enabled") is not False:
-                        raise ValueError
+                    if exit_only:
+                        if receipt:
+                            active = journal.latest(CRYPTO_EXIT_EVENT, "control")
+                            if (receipt["payload"].get("owner_id") != self.owner
+                                    or receipt["payload"].get("nonce") != command["nonce"]
+                                    or active != receipt or not crypto_exits_permitted(journal)):
+                                raise ValueError
+                        elif not authorize_crypto_exits(journal, command_id=command["id"], nonce=command["nonce"],
+                                                        owner_id=self.owner, timestamp=_stamp(_time(self.clock()))):
+                            raise ValueError
+                    else:
+                        if not receipt:
+                            journal.set_kill_switch(False, "operator_resume_entries:" + command["id"], request_id=key)
+                        if journal.kill_switch().get("enabled") is not False:
+                            raise ValueError
                 except Exception:
                     refusal = "resume_check_failed"
             ack_at = _stamp(_time(self.clock()))
@@ -581,17 +650,20 @@ class Publisher:
             try:
                 result = self.request("PATCH", "paper_commands", {
                     "owner_id": "eq." + self.owner, "id": "eq." + command["id"],
-                    "nonce": "eq." + command["nonce"], "kind": "eq." + RESUME_KIND,
+                    "nonce": "eq." + command["nonce"], "kind": "eq." + kind,
                     "status": "eq.queued", "select": COMMAND_COLUMNS},
                     {"status": status, "acknowledged_at": ack_at, "error": error},
                     prefer="return=representation")
                 if not isinstance(result, list) or len(result) != 1:
                     raise ValueError
-                self._resume_row(result[0], _time(self.clock()), status=status, error=error)
+                confirmed = self._resume_row(result[0], _time(self.clock()), status=status, kind=kind, error=error)
+                if (any(confirmed[key] != command[key] for key in ("id", "owner_id", "nonce", "_created"))
+                        or _time(confirmed["acknowledged_at"]) != _time(ack_at)):
+                    raise ValueError
             except (PublisherError, ValueError, TypeError, KeyError):
                 # The local journal stays authoritative; the row is retried later.
                 pass
-            outcome = "resumed" if refusal is None else refusal
+            outcome = ("crypto_exits_resumed" if exit_only else "resumed") if refusal is None else refusal
             print("Paper resume request " + command["id"] + ": " + outcome
                   + "; latch reason=" + str(before.get("reason")), flush=True)
             outcomes.append((command["id"], outcome))

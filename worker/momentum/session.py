@@ -39,6 +39,7 @@ class PaperSession:
     def __init__(self, config, provider, *, journal=None, snapshot_builder=None, clock=None,
                  expected_account_id=None, execution_guard=None, entry_guard=None, advisor=None):
         self.config = config
+        self.exploration = getattr(config, "paper_exploration_enabled", False)
         self.provider = provider
         self.journal = journal or Journal(config.db_path)
         self.builder = snapshot_builder or SnapshotBuilder(provider, config)
@@ -53,11 +54,13 @@ class PaperSession:
         # Optional Gemini chart reader (AI_ADVISOR.md). Inactive unless both
         # AI_ADVISOR_ENABLED and AI_ADVISOR_MODE say so; it never sizes orders.
         # Env-built advisors may run cotrade only when the reviewed config covers it.
-        self._cotrade_reviewed = advisor is not None or bool(getattr(config, "ai_cotrade", None))
+        self._cotrade_reviewed = (advisor is not None or bool(getattr(config, "ai_cotrade", None))
+                                 or self.exploration and bool(getattr(config, "ai_paper_execute", None)))
         if advisor is None:
             try:
                 from pathlib import Path
-                advisor = AIAdvisor.from_env(default_log_dir=str(Path(config.db_path).parent / "ai_advisor"))
+                advisor = AIAdvisor.from_env(default_log_dir=str(Path(config.db_path).parent / "ai_advisor"),
+                                             paper_exploration_enabled=self.exploration)
             except Exception:
                 advisor = None
         self.advisor = advisor
@@ -127,8 +130,8 @@ class PaperSession:
             local = parse_time(snapshot.get("now")).astimezone(NY)
             session = snapshot.get("session") or {}
             return (session.get("is_trading_day") is True
-                    and clock_time.fromisoformat(self.strategy.trade_start_et) <= local.time()
-                    < clock_time.fromisoformat(self.strategy.trade_end_et))
+                    and (clock_time(9, 30) if self.exploration else clock_time.fromisoformat(self.strategy.trade_start_et)) <= local.time()
+                    < (clock_time(16) if self.exploration else clock_time.fromisoformat(self.strategy.trade_end_et)))
         except Exception:
             return False
 
@@ -145,9 +148,13 @@ class PaperSession:
 
     def _reconcile(self, run_id, now):
         requests = self.journal.events(event_type="paper_order_requested")
-        if len(requests) > 1000:
+        if not self.exploration and len(requests) > 1000:
             raise BrokerError("Prototype recovery cap reached; import a complete execution ledger before continuing")
         known = {row["payload"]["client_order_id"]: row["payload"] for row in requests}
+        previous_orders = {}
+        for event in self.journal.events(event_type="paper_order_observed"):
+            previous = event["payload"]["order"]
+            previous_orders[previous.get("client_order_id")] = previous
         account_requested_at = self.clock()
         account = self.provider.account()
         account_received_at = self.clock()
@@ -201,9 +208,8 @@ class PaperSession:
                 except (ValueError, TypeError, ArithmeticError):
                     errors.append("filled_price_unknown")
                     continue
-            old = [e for e in self.journal.events(event_type="paper_order_observed")
-                   if e["payload"]["order"].get("client_order_id") == client_id]
-            if old and filled < whole(old[-1]["payload"]["order"].get("filled_qty")):
+            old = previous_orders.get(client_id)
+            if old and filled < whole(old.get("filled_qty")):
                 errors.append("cumulative_fill_regressed")
             digest = sha256(canonical_json(order).encode()).hexdigest()[:24]
             self.journal.append(run_id, "paper_order_observed", {"order": order, "broker_confirmed": True},
@@ -312,7 +318,9 @@ class PaperSession:
                 extra_exposure, extra_positions = external()
                 exposure += Decimal(str(extra_exposure))
                 open_positions += int(extra_positions)
-            realized = Decimal(str(account.get("realized_pnl")))
+            realized = (Decimal(str(account.get("realized_pnl")))
+                        + Decimal(str(account.get("unrealized_pnl")))
+                        - Decimal(str(account.get("fees"))))
             quote = snapshot.get("quote") or {}
             now = self.clock()
             ages = [(now - parse_time(quote[key])).total_seconds() for key in ("timestamp", "received_at")]
@@ -345,6 +353,8 @@ class PaperSession:
         # Pausing entries must keep reconciliation and protective exits running.
         if type(allow_entries) is not bool or type(execute) is not bool:
             raise ValueError("Execution flags must be booleans")
+        watchlist_entries_paused = not self.config.large_cap_entries_enabled
+        allow_entries = allow_entries and not watchlist_entries_paused
         if not self._owner:
             raise PaperDisabled("PaperSession must own its persistent journal lease")
         if self.config.mode != "paper":
@@ -389,7 +399,7 @@ class PaperSession:
             now = self.clock()
             if now.astimezone(NY).date().isoformat() != day:
                 errors.append("session_changed_during_cycle")
-            if (now-parse_time(evidence["as_of"])).total_seconds() > 5:
+            if not 0 <= (now - parse_time(evidence["as_of"])).total_seconds() <= 5:
                 errors.append("account_reconciliation_became_stale")
             if not market_skip_reason and ledger_valid and not paper_session_ledger_fresh(ledger["as_of"], now):
                 errors.append("session_ledger_became_stale")
@@ -441,7 +451,8 @@ class PaperSession:
                     raise PaperDisabled("Paper execution configuration or ownership is not approved")
                 if not reconciled:
                     raise PaperDisabled("Complete current account/order/position/fee reconciliation required")
-                if not 0 <= (now-parse_time(evidence["as_of"])).total_seconds() <= 5:
+                evidence_age = (now-parse_time(evidence["as_of"])).total_seconds()
+                if not 0 <= evidence_age <= 5:
                     raise PaperDisabled("Account reconciliation stale before submission")
                 if not ledger_valid or not paper_session_ledger_fresh(ledger["as_of"], now):
                     raise PaperDisabled("Session P&L/fee ledger stale before submission")
@@ -452,6 +463,21 @@ class PaperSession:
                     raise PaperDisabled("New entries are durably halted")
 
             ai = self._active_advisor()
+            if ai is not None and evidence.get("reconciled"):
+                confirmed = []
+                for cid, order in evidence.get("orders", {}).items():
+                    if Decimal(str(order.get("filled_qty") or "0")) <= 0:
+                        continue
+                    source_intent = (evidence.get("known", {}).get(cid) or {}).get("intent") or {}
+                    confirmed.append({**order, "broker_order_id": order.get("id"),
+                                      "client_order_id": cid, "asset_class": "us_equity",
+                                      "intent": source_intent,
+                                      "setup_id": source_intent.get("setup_id"),
+                                      "decision_id": source_intent.get("decision_id", source_intent.get("setup_id")),
+                                      "source": source_intent.get("source", "rules")})
+                self._ai_safe(lambda: ai.record_confirmed_fills(confirmed))
+                if ledger_valid:
+                    self._ai_safe(lambda: ai.record_accounting_snapshot(ledger))
             cotrade = (ai is not None and self._ai_safe(lambda: ai.mode) == "cotrade"
                        and self._cotrade_reviewed)
             entry_candidates = []
@@ -467,6 +493,13 @@ class PaperSession:
                 action = {"kind": "paper_entry_intent", "intent": checked.intent, "submitted": False, "filled_qty": 0}
                 if extra:
                     action.update(extra)
+                    if self.exploration and extra.get("source"):
+                        action["intent"] = {**checked.intent, "source": extra["source"],
+                                            "ai_signal": extra.get("ai_signal")}
+                if self.exploration and ai is not None:
+                    self._ai_safe(lambda: ai.note_candidate(
+                        action.get("source", "rules"), action["intent"], self._ai_signal(ai, checked.intent["symbol"]),
+                        submitted=False, outcome="entry_intent"))
                 if execute:
                     guard("buy")
                     # Entry screen only. Protective exits use the sell path and
@@ -476,13 +509,16 @@ class PaperSession:
                     if not approved:
                         actions.append(action)
                         return action
-                    self.provider.submit(checked.intent, self.journal, run_id, quote=snapshot["quote"], guard=lambda: guard("buy"))
+                    self.provider.submit(action["intent"], self.journal, run_id, quote=snapshot["quote"], guard=lambda: guard("buy"))
                     # Reserve acknowledged/uncertain opening quantity before considering another symbol.
                     account["open_order_qty"] += checked.intent["qty"]
                     action["submitted"] = True
                 else:
                     # A dry run also proposes at most one allocation per cycle.
                     account["open_order_qty"] += checked.intent["qty"]
+                if self.exploration:
+                    reserved = Decimal(str(checked.intent["qty"])) * Decimal(str(checked.intent["entry_limit"]))
+                    account["buying_power"] = str(max(Decimal("0"), Decimal(account["buying_power"]) - reserved))
                 actions.append(action)
                 return action
 
@@ -498,26 +534,34 @@ class PaperSession:
                                           halt_new_entries=not allow_entries or bool(control.get("enabled") and not control.get("flatten_requested")))
                 checkpoint("decision-"+symbol)
                 position = next((p for p in evidence["positions"] if p["symbol"] == symbol), None)
+                signal = self._ai_signal(ai, symbol)
                 force_exit = checked.reasons[0] if checked.metrics.get("flatten_required") else None
                 if force_exit is None and stock_clock and stock_clock.must_flatten(now):
                     force_exit = "session_end"
+                if (force_exit is None and self.exploration and position and signal is not None
+                        and getattr(signal, "status", None) == "ok" and getattr(signal, "call", None) == "sell"
+                        and getattr(signal, "symbol", None) == symbol):
+                    force_exit = "gemini_sell_signal"
                 exit_decision = evaluate_exit(position, snapshot, self.strategy,
                                              force_reason=force_exit) if position else None
                 decisions.append({"symbol": symbol, "strategy": setup.to_dict(), "risk": checked.to_dict(),
                                   "exit": exit_decision.to_dict() if exit_decision else None})
-                signal = self._ai_signal(ai, symbol)
                 if ai is not None:
                     decisions[-1]["ai_signal"] = self._ai_safe(lambda: signal.to_dict()) if signal is not None else None
-                need_cancel_entries = bool(checked.metrics.get("cancel_entries_required") or (exit_decision and exit_decision.accepted))
+                opening_for_symbol = ([order for order in evidence["opening"] if order["symbol"] == symbol]
+                                      if self.exploration else evidence["opening"])
+                cancel_all_entries = bool(checked.metrics.get("cancel_entries_required"))
                 for order in evidence["opening"]:
                     submitted = parse_time(order.get("submitted_at") or evidence["known"][order["client_order_id"]]["intent"]["observed_at"])
                     expired = (now-submitted).total_seconds() >= self.config.order_ttl_seconds
-                    if (need_cancel_entries or expired) and not any(a.get("order_id") == order["id"] for a in actions):
+                    cancel_for_exit = bool(exit_decision and exit_decision.accepted
+                                           and (not self.exploration or order["symbol"] == symbol))
+                    if (cancel_all_entries or cancel_for_exit or expired) and not any(a.get("order_id") == order["id"] for a in actions):
                         actions.append({"kind": "cancel_opening_remainder", "order_id": order["id"], "confirmed": False})
                         if execute and evidence["reconciled"] and self.execution_guard() is True:
                             self.provider.cancel(order, self.journal, run_id, guard=self._cancel_allowed)
                 if exit_decision and exit_decision.accepted:
-                    if evidence["opening"]:
+                    if opening_for_symbol:
                         actions.append({"kind": "exit_waiting_for_opening_order_reconciliation", "symbol": symbol})
                         continue
                     existing_exits = [o for o in evidence["closing"] if o["symbol"] == symbol]
@@ -535,9 +579,15 @@ class PaperSession:
                                        and evidence["known"][cid]["intent"].get("setup_id") == position["setup_id"]]
                     intent = {**exit_decision.intent, "setup_id": position["setup_id"],
                               "exit_generation": str(len(completed_exits))}
+                    if self.exploration:
+                        intent.update(source="ai" if intent.get("reason") == "gemini_sell_signal" else "rules",
+                                      ai_signal=self._ai_safe(lambda: signal.to_dict()) if signal is not None else None)
+                        if ai is not None:
+                            self._ai_safe(lambda: ai.note_candidate(intent["source"], intent, signal,
+                                                                    submitted=False, outcome="exit_intent"))
                     action = {"kind": "paper_exit_intent", "intent": intent, "submitted": False,
                               "positions_confirmed_flat": False}
-                    if ai is not None:
+                    if ai is not None and not self.exploration:
                         try:
                             ai.record_outcome(position, intent)
                         except Exception:
@@ -546,8 +596,11 @@ class PaperSession:
                         guard("sell")
                         self.provider.submit(intent, self.journal, run_id, quote=snapshot["quote"], guard=lambda: guard("sell"))
                         action["submitted"] = True
+                    if self.exploration and ai is not None:
+                        self._ai_safe(lambda: ai.note_candidate(intent["source"], intent, signal,
+                                                                submitted=action["submitted"], outcome="exit_intent"))
                     actions.append(action)
-                elif allow_entries and not position and checked.accepted and not evidence["closing"] and not cotrade:
+                elif allow_entries and not position and checked.accepted and (not evidence["closing"] or self.exploration and not any(o["symbol"] == symbol for o in evidence["closing"])) and not cotrade:
                     # Rules decide alone (advisor off or advise mode: AI calls are only tagged and logged).
                     tag = (self._ai_safe(lambda: {"source": ai.classify(True, signal),
                                                   "ai_signal": signal.to_dict() if signal else None},
@@ -557,7 +610,7 @@ class PaperSession:
                     if ai is not None:
                         self._ai_safe(lambda: ai.note_candidate(action["source"], checked.intent, signal,
                                                                 submitted=action["submitted"], outcome="entry_intent"))
-                elif allow_entries and not position and not evidence["closing"]:
+                elif allow_entries and not position and (not evidence["closing"] or self.exploration and not any(o["symbol"] == symbol for o in evidence["closing"])):
                     if ai is not None and not cotrade and not checked.accepted:
                         # advise mode: record what an AI-only candidate would have been; never trade it.
                         if self._ai_safe(lambda: ai.classify(False, signal)) == "ai":
@@ -613,6 +666,7 @@ class PaperSession:
                           and "paper_account_identity_mismatch" not in evidence["errors"]),
                       "reconciled": not errors, "execute_requested": execute, "entries_enabled": allow_entries,
                       "execution_configured": not self.config.paper_blockers(),
+                      "entry_pause_reason": "large_cap_entries_disabled" if watchlist_entries_paused else None,
                       "errors": sorted(set(errors)), "account": account, "positions": evidence["positions"],
                       "broker_positions": evidence["actual_positions"],
                       "open_orders": evidence["open_orders"], "actions": actions, "decisions": decisions,

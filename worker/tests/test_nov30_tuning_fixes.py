@@ -42,7 +42,7 @@ PROD_SHAPE = {
     "OANDA_PRACTICE_ORDERS_ENABLED": "false",
     "CRYPTO_MAX_QUOTE_AGE_SECONDS": "10",
 }
-PROD_SHAPE_HASH = "75a13c1f425e84191423dc87df0c30d665d2f19215b24de33a7f46e7edd920c6"
+PROD_SHAPE_HASH = "00b33bf8737fa60ea3a3c1b2dfc61d58290d6c9862b7c6e2012a88fdbed6f4e0"
 
 
 def _quote(mid="100", age_ms=100):
@@ -257,14 +257,17 @@ class HashStabilityTests(unittest.TestCase):
         same = Config.from_env({**PROD_SHAPE, "CRYPTO_MOMENTUM_MIN_RISE_PCT": "0.5"})
         self.assertEqual(same.review_hash(), current.review_hash())
 
-    def test_proposed_values_change_the_prod_hash(self):
-        proposed = Config.from_env({
+    def test_reviewed_round_four_hashes_for_the_proposed_paper_settings(self):
+        proposed = {
             **PROD_SHAPE,
             "CRYPTO_MAX_QUOTE_AGE_SECONDS": "15",
             "CRYPTO_MOMENTUM_MIN_RISE_PCT": "0.20",
             "STOCK_MAX_TRADE_AGE_SECONDS": "15",
-        })
-        self.assertNotEqual(proposed.review_hash(), PROD_SHAPE_HASH)
+        }
+        self.assertEqual(Config.from_env(proposed).review_hash(),
+                         "5571c0f2c18a74a2be799568a4cbb3d9ed6e6c8c33469353a1a24e0eb88ab2e1")
+        self.assertEqual(Config.from_env({**proposed, "CRYPTO_UNIVERSE_MODE": "dynamic"}).review_hash(),
+                         "f7c5bbeaa7ac674734db769ab51cc3eb6b09c778c5586f8593fb7324f655670f")
 
 
 if __name__ == "__main__":

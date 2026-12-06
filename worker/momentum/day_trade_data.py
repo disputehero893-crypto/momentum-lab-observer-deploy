@@ -24,9 +24,11 @@ Safety rules baked in:
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time as _time
 from collections import deque
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Mapping, Sequence
@@ -34,15 +36,21 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .config import DATA_API_HOST
+from .config import DATA_API_HOST, SYMBOL
 from .day_trade_core import local
 from .ross_cameron_small_cap_v1 import Catalyst, ProviderSet, ScannerRow
 
 FMP_HOST = "https://financialmodelingprep.com"
+SEC_DATA_HOST = "https://data.sec.gov"
+SEC_WWW_HOST = "https://www.sec.gov"
 ENABLE_FLAG = "DAY_TRADE_DATA_PROVIDERS_ENABLED"
-ALLOWED_HOSTS = frozenset({FMP_HOST, DATA_API_HOST})
+ALLOWED_HOSTS = frozenset({FMP_HOST, DATA_API_HOST, SEC_DATA_HOST, SEC_WWW_HOST})
 MAX_BODY_BYTES = 2_000_000
+SEC_MAX_BODY_BYTES = 8_000_000
 ZERO = Decimal(0)
+MAX_VERIFIED_FLOAT_FACTS = 100
+VERIFIED_FLOAT_MAX_AGE = timedelta(days=7)
+_FLOAT_SOURCE_HOST = re.compile(r"(?:[a-z0-9-]+\.)+[a-z]{2,63}\Z", re.ASCII)
 
 # transport(url, headers, timeout) -> (status, body bytes). Tests inject a fake.
 Transport = Callable[[str, Mapping[str, str], float], "tuple[int, bytes]"]
@@ -53,6 +61,13 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def _max_body_bytes(url: str) -> int:
+    parts = urlsplit(url)
+    if f"{parts.scheme}://{parts.netloc}" in {SEC_DATA_HOST, SEC_WWW_HOST}:
+        return SEC_MAX_BODY_BYTES
+    return MAX_BODY_BYTES
+
+
 def default_transport(url: str, headers: Mapping[str, str], timeout: float) -> tuple[int, bytes]:
     parts = urlsplit(url)
     if f"{parts.scheme}://{parts.netloc}" not in ALLOWED_HOSTS:
@@ -60,7 +75,14 @@ def default_transport(url: str, headers: Mapping[str, str], timeout: float) -> t
     request = Request(url, headers=dict(headers), method="GET")
     try:
         with build_opener(_NoRedirect).open(request, timeout=timeout) as response:
-            return response.status, response.read(MAX_BODY_BYTES + 1)
+            limit = _max_body_bytes(url) + 1
+            body = bytearray()
+            while len(body) < limit:
+                chunk = response.read(min(65_536, limit - len(body)))
+                if not chunk:
+                    break
+                body.extend(chunk)
+            return response.status, bytes(body)
     except HTTPError as exc:  # status only; the message could echo the URL
         return exc.code, b""
 
@@ -116,7 +138,7 @@ class _Client:
             return self._fail(f"http_{status}")
         if status != 200:
             return self._fail(f"http_{status}")
-        if len(body) > MAX_BODY_BYTES:
+        if len(body) > _max_body_bytes(url):
             return self._fail("body_too_large")
         try:
             data = json.loads(body, parse_float=Decimal, parse_constant=_reject_constant)
@@ -174,7 +196,87 @@ def _clean_symbol(symbol: Any) -> str | None:
     return None
 
 
-# ---- float: FMP ------------------------------------------------------------------
+# ---- float: reviewed public facts or an entitled FMP adapter ----------------------
+@dataclass(frozen=True)
+class VerifiedFloatFact:
+    symbol: str
+    float_shares: int
+    as_of: datetime
+    source: str
+
+    def __post_init__(self):
+        if (not isinstance(self.symbol, str) or not SYMBOL.fullmatch(self.symbol)
+                or type(self.float_shares) is not int or not 1 <= self.float_shares <= 1_000_000_000_000
+                or not isinstance(self.as_of, datetime) or self.as_of.utcoffset() is None
+                or not isinstance(self.source, str) or not 1 <= len(self.source) <= 500
+                or any(not 33 <= ord(c) <= 126 for c in self.source)):
+            raise ValueError("invalid verified share float fact")
+        parts = urlsplit(self.source)
+        if (parts.scheme != "https" or not _FLOAT_SOURCE_HOST.fullmatch(parts.hostname or "")
+                or parts.netloc.lower() != parts.hostname or parts.query or parts.fragment
+                or not parts.path or "\\" in self.source):
+            raise ValueError("verified float source must be a public HTTPS document URL")
+
+    def review_value(self) -> tuple[str, int, str, str]:
+        return self.symbol, self.float_shares, _utc(self.as_of).isoformat(), self.source
+
+
+def parse_verified_float_facts(raw: str) -> tuple[VerifiedFloatFact, ...]:
+    """Parse bounded public fact rows. Values are reviewed evidence, never fetched at runtime."""
+    if not isinstance(raw, str) or len(raw) > 60_000:
+        raise ValueError("invalid verified share float fact list")
+    if not raw.strip():
+        return ()
+
+    def unique_fields(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("duplicate verified share float field")
+        return values
+
+    rows = json.loads(raw, object_pairs_hook=unique_fields)
+    if not isinstance(rows, list) or len(rows) > MAX_VERIFIED_FLOAT_FACTS:
+        raise ValueError("invalid verified share float fact list")
+    facts = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"symbol", "float_shares", "as_of", "source"}:
+            raise ValueError("invalid verified share float fact")
+        facts.append(VerifiedFloatFact(row["symbol"], row["float_shares"], _parse_ts(row["as_of"]), row["source"]))
+    if len({fact.symbol for fact in facts}) != len(facts):
+        raise ValueError("duplicate verified share float symbol")
+    return tuple(sorted(facts, key=lambda fact: fact.symbol))
+
+
+class VerifiedFloatProvider:
+    """Use timestamped, reviewed float counts without a paid data feed."""
+
+    name = "verified-operator-float"
+    enforce_in_exploration = True
+
+    def __init__(self, facts: tuple[VerifiedFloatFact, ...], fallback=None):
+        self._facts = {fact.symbol: fact for fact in facts}
+        self._fallback = fallback
+        self.last_skip = None
+
+    def float_shares(self, symbol: str, as_of: datetime) -> int | None:
+        fact = self._facts.get(symbol)
+        if fact is None:
+            self.last_skip = "verified_float_fact_missing"
+        elif not isinstance(as_of, datetime) or as_of.utcoffset() is None or as_of < fact.as_of:
+            self.last_skip = "verified_float_fact_not_yet_available"
+        elif as_of - fact.as_of > VERIFIED_FLOAT_MAX_AGE:
+            self.last_skip = "verified_float_fact_expired"
+        else:
+            self.last_skip = None
+            return fact.float_shares
+        return self._fallback.float_shares(symbol, as_of) if self._fallback is not None else None
+
+    def status(self) -> dict:
+        fallback = self._fallback.status() if self._fallback is not None else {}
+        return {"provider": self.name, "configured_symbols": len(self._facts), "last_skip": self.last_skip,
+                "fallback_configured": self._fallback is not None, "last_error": fallback.get("last_error")}
+
+
 class FmpFloatProvider:
     """Share float from FMP ``/stable/shares-float``. Cached per symbol per New York day.
 
@@ -461,13 +563,14 @@ def _flag(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def build_provider_set(env: Mapping[str, str], *, transport: Transport | None = None,
+def build_provider_set(env: Mapping[str, str], *, float_facts: tuple[VerifiedFloatFact, ...] = (),
+                       float_mode: str = "legacy", sec_user_agent: str = "",
+                       transport: Transport | None = None,
                        clock: Callable[[], float] = _time.monotonic) -> ProviderSet:
     """Construct the adapters only when ``DAY_TRADE_DATA_PROVIDERS_ENABLED`` is true.
 
-    Each adapter additionally needs its own credentials (``FMP_API_KEY`` for float;
-    ``ALPACA_API_KEY`` + ``ALPACA_SECRET_KEY`` for scanner and news). A missing credential
-    leaves that slot empty, so the profile stays blocked. Nothing here reads
+    Float uses the reviewed SEC source, operator facts or an entitled FMP key. Scanner and news require
+    ``ALPACA_API_KEY`` and ``ALPACA_SECRET_KEY``. Nothing here reads
     ``DAY_TRADE_PROFILE``, and with the flag off the result is an empty ProviderSet.
     """
     if not _flag(env.get(ENABLE_FLAG)):
@@ -476,7 +579,14 @@ def build_provider_set(env: Mapping[str, str], *, transport: Transport | None = 
     key_id, secret = env.get("ALPACA_API_KEY", "").strip(), env.get("ALPACA_SECRET_KEY", "").strip()
     feed = env.get("ALPACA_DATA_FEED", "iex").strip().lower()
     feed = feed if feed in {"iex", "sip"} else "iex"
+    if float_mode == "sec_outstanding":
+        from .sec_float import SecOutstandingFloatProvider
+        float_provider = SecOutstandingFloatProvider(sec_user_agent, transport=transport, clock=clock)
+    else:
+        float_provider = FmpFloatProvider(fmp_key, transport=transport, clock=clock) if fmp_key else None
+        if float_facts:
+            float_provider = VerifiedFloatProvider(float_facts, fallback=float_provider)
     return ProviderSet(
-        float_provider=FmpFloatProvider(fmp_key, transport=transport, clock=clock) if fmp_key else None,
+        float_provider=float_provider,
         catalyst_provider=AlpacaNewsCatalystProvider(key_id, secret, transport=transport, clock=clock) if key_id and secret else None,
         gainers_scanner=AlpacaMoversScanner(key_id, secret, transport=transport, feed=feed, clock=clock) if key_id and secret else None)

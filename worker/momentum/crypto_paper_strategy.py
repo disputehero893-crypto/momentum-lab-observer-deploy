@@ -1,4 +1,4 @@
-"""Conservative spot-crypto momentum decisions. No network and no orders.
+"""Spot-crypto momentum decisions. No network and no orders.
 
 The equity strategy is an intraday bull flag: New York session, a $2–$20
 price band, float, and a news catalyst. Crypto quotes are only a bid and an
@@ -8,19 +8,25 @@ given back. It never shorts.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
+
+from .crypto_costs import (HARD_EXIT_SECONDS, NET_STOP_LOSS, NET_TAKE_PROFIT, QTY_STEP,
+                           TIMED_EXIT_NET_FLOOR, TIMED_EXIT_SECONDS, net_sale_proceeds,
+                           net_stop_bid, planned_unit_loss, position_cost, position_stop_bid)
+from .models import InputError
+from .risk import paper_allocation_notional
 
 RULE_NAME = "crypto_spot_momentum_v1"
 # Four fresh mids. The newest must be at least this far above the oldest.
 HISTORY_POINTS = 4
 # Default 0.50% rise. Overridable via Config.crypto_momentum_min_rise_pct.
 MIN_RISE = Decimal("0.005")
-# One percent under the entry. Sizes the buy and is the exit line.
-STOP_FRACTION = Decimal("0.01")
-QTY_STEP = Decimal("0.000000001")
+STOP_FRACTION = NET_STOP_LOSS
 # Same open-position cap as the shared paper risk screen.
 MAX_OPEN_POSITIONS = 3
+PROTECTIVE_REASONS = {"stop_hit", "take_profit", "time_exit", "take_profit_net",
+                      "maximum_hold_exit", "time_exit_net_nonnegative"}
 
 
 def _decimal(value):
@@ -40,9 +46,10 @@ def _aware(value):
     return parsed.astimezone(timezone.utc)
 
 
-def quote_from_row(row, *, now):
+def quote_from_row(row, *, now, paper_exploration_enabled=False):
     """A fresh crypto-watch row, or None when it cannot be traded."""
-    if not isinstance(row, dict) or row.get("status") != "fresh":
+    statuses = {"fresh", "stale"} if paper_exploration_enabled is True else {"fresh"}
+    if not isinstance(row, dict) or row.get("status") not in statuses:
         return None
     try:
         bid = _decimal(row.get("bid"))
@@ -87,59 +94,110 @@ def min_rise_from_config(config) -> Decimal:
     return Decimal(str(pct)) / Decimal("100")
 
 
+def protection_decision(quote, held, *, now, time_and_profit=False):
+    """Mark a long at executable bid, with coin fees in its USD basis."""
+    if not held:
+        return None
+    bid, qty = quote["bid"], held["qty"]
+    basis = position_cost(held)
+    net_return = net_sale_proceeds(qty, bid) / basis - 1
+    opened_at = held.get("opened_at")
+    age = None
+    if opened_at:
+        try:
+            age = (now - _aware(opened_at)).total_seconds()
+        except (ValueError, TypeError):
+            pass
+    info = {
+        "pair": quote["pair"], "rule": RULE_NAME, "action": "sell",
+        "projected_net_return": format(net_return, "f"),
+        "order": {"symbol": quote["pair"], "side": "sell", "type": "market", "time_in_force": "ioc",
+                  "qty": format(qty, "f"), "price": format(bid, "f"), "protective": True},
+    }
+    if bid <= position_stop_bid(held):
+        return {**info, "reason": "stop_hit"}
+    if time_and_profit:
+        if net_return >= NET_TAKE_PROFIT:
+            return {**info, "reason": "take_profit_net"}
+        if age is not None and age >= HARD_EXIT_SECONDS:
+            return {**info, "reason": "maximum_hold_exit"}
+        if age is not None and age >= TIMED_EXIT_SECONDS and net_return >= TIMED_EXIT_NET_FLOOR:
+            return {**info, "reason": "time_exit_net_nonnegative"}
+    return None
+
+
 def decide_crypto(quote, history, position, *, risk_cfg, exposure, open_positions, realized_pnl,
-                  min_rise=None):
+                  min_rise=None, account_equity=None, buying_power=None, ranked=False):
     """Return a buy, a sell, or a hold. `history` is older mids, not including `quote`."""
+    exploration = getattr(risk_cfg, "paper_exploration_enabled", False)
     rise_floor = MIN_RISE if min_rise is None else _decimal(min_rise)
     pair = quote["pair"]
+    if exploration:
+        try:
+            bid, ask, mid = (_decimal(quote[name]) for name in ("bid", "ask", "mid"))
+            exposure_value, pnl_value = _decimal(exposure), _decimal(realized_pnl)
+            if (bid <= 0 or ask <= 0 or mid <= 0 or not bid <= mid <= ask
+                    or exposure_value < 0 or type(open_positions) is not int or open_positions < 0
+                    or type(quote["age_ms"]) is not int or quote["age_ms"] < 0):
+                raise ValueError("invalid_crypto_input")
+            if position:
+                held_qty, held_entry = _decimal(position["qty"]), _decimal(position["entry"])
+                if held_qty < 0 or (held_qty > 0 and held_entry <= 0):
+                    raise ValueError("invalid_crypto_position")
+        except (ValueError, TypeError, KeyError, ArithmeticError):
+            return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "invalid_crypto_input", "order": None}
     held = position if position and position.get("qty", Decimal("0")) > 0 else None
-    points = list(history) + [quote["mid"]]
-    rise_anchor = points[-HISTORY_POINTS] if len(points) >= HISTORY_POINTS else None
-    trend_up = (
-        rise_anchor is not None
-        and all(points[index] <= points[index + 1] for index in range(len(points) - HISTORY_POINTS, len(points) - 1))
-        and rise_anchor > 0
-        and (quote["mid"] - rise_anchor) / rise_anchor >= rise_floor
-    )
-    age_limit_ms = int(risk_cfg.max_quote_age_seconds * 1000)
+    if quote["age_ms"] > risk_cfg.max_quote_age_seconds * 1000:
+        return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "stale_quote", "order": None}
+    if held is not None:
+        now = quote["source_at"] + timedelta(milliseconds=quote["age_ms"])
+        protection = protection_decision(quote, held, now=now, time_and_profit=ranked)
+        if protection is not None:
+            return protection
+        if not exploration:
+            return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "position_open", "order": None}
+    points = [_decimal(value) for value in history] + [_decimal(quote["mid"])]
+    if any(value <= 0 for value in points):
+        return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "invalid_price_history", "order": None}
+    faster = exploration and not ranked
+    history_points = 2 if faster else HISTORY_POINTS
+    # Exploration evaluates actual net movement; the loop supplies distinct
+    # source timestamps. It does not require every intervening tick to rise.
+    rise_anchor = points[0] if faster and len(points) >= 2 else (
+        points[-HISTORY_POINTS] if len(points) >= HISTORY_POINTS else None)
+    trend_up = (rise_anchor is not None and rise_anchor > 0 and (
+        quote["mid"] > rise_anchor if faster else (
+            all(points[index] <= points[index + 1] for index in range(len(points) - HISTORY_POINTS, len(points) - 1))
+            and (quote["mid"] - rise_anchor) / rise_anchor >= rise_floor)))
     spread_bps = (quote["ask"] - quote["bid"]) / quote["mid"] * Decimal("10000")
 
-    if held is not None:
-        stop_line = held["entry"] * (Decimal("1") - STOP_FRACTION)
-        if quote["mid"] <= stop_line:
-            return {
-                "rule": RULE_NAME, "pair": pair, "action": "sell", "reason": "stop_hit",
-                "order": {
-                    "symbol": pair, "side": "sell", "type": "market", "time_in_force": "ioc",
-                    "qty": format(held["qty"], "f"), "price": format(quote["bid"], "f"),
-                    "protective": True,
-                },
-            }
-        return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "position_open", "order": None}
-
-    if quote["age_ms"] > age_limit_ms:
-        return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "stale_quote", "order": None}
     if spread_bps > risk_cfg.max_spread_bps:
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "spread_too_wide", "order": None}
-    if realized_pnl <= -risk_cfg.max_daily_loss:
+    if realized_pnl <= -min(risk_cfg.max_daily_loss, Decimal("75")):
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "daily_loss_limit", "order": None}
     if open_positions >= MAX_OPEN_POSITIONS:
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "position_limit", "order": None}
     if not trend_up:
-        reason = "momentum_history_short" if len(points) < HISTORY_POINTS else "momentum_not_rising"
+        reason = "momentum_history_short" if len(points) < history_points else "momentum_not_rising"
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": reason, "order": None}
 
+    stop = net_stop_bid(quote["ask"]).quantize(QTY_STEP, rounding=ROUND_DOWN)
+    risk_unit = planned_unit_loss(quote["ask"], min(stop, quote["bid"]))
+    trade_budget = min(risk_cfg.per_trade_risk, Decimal("25"),
+                       min(risk_cfg.max_daily_loss, Decimal("75")) + min(realized_pnl, Decimal(0)))
     room = min(risk_cfg.max_notional, Decimal("1000")) - exposure
-    risk_unit = quote["ask"] * STOP_FRACTION
-    risk_qty = (risk_cfg.per_trade_risk / risk_unit).quantize(QTY_STEP, rounding=ROUND_DOWN)
-    notional_qty = _qty(
-        quote["ask"], max_notional=risk_cfg.max_notional,
-        max_shares=risk_cfg.max_shares, room=room,
-    )
+    notional_cap = min(risk_cfg.max_notional, Decimal("1000"))
+    if exploration:
+        try:
+            allocation = paper_allocation_notional(risk_cfg, account_equity=account_equity, buying_power=buying_power)
+        except (InputError, ValueError, TypeError, ArithmeticError):
+            return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "paper_account_unavailable", "order": None}
+        notional_cap = min(notional_cap, allocation)
+    notional_qty = _qty(quote["ask"], max_notional=notional_cap, max_shares=risk_cfg.max_shares, room=room)
+    risk_qty = (trade_budget / risk_unit).quantize(QTY_STEP, rounding=ROUND_DOWN)
     qty = min(risk_qty, notional_qty)
-    if qty <= 0 or qty * risk_unit > risk_cfg.per_trade_risk:
+    if qty <= 0 or qty * risk_unit > trade_budget:
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "quantity_below_risk_step", "order": None}
-    stop = quote["ask"] * (Decimal("1") - STOP_FRACTION)
     return {
         "rule": RULE_NAME, "pair": pair, "action": "buy", "reason": "momentum_rise",
         "order": {

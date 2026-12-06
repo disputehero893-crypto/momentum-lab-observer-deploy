@@ -20,7 +20,8 @@ import threading
 import time
 import uuid
 
-from .activities import fetch_activities, timestamp_parts
+from .activities import ActivityImportError, fetch_activities, timestamp_parts
+from .activity_completeness import apply_certification, certify_import
 from .alpaca import BrokerError, PaperClient, PaperDisabled, parse_time
 from .data import SnapshotBuilder
 from .journal import Journal, canonical_json
@@ -29,10 +30,9 @@ from .market_observation import (MarketWatchCollector, market_data_evidence,
                                  market_watch_from_snapshots, sanitize_market_watch)
 from .models import NY
 from .publisher import Publisher, dispatch_error_detail
-from .resume import config_report, control_report, resume_refusal
+from .resume import config_report, control_report, crypto_exits_permitted, resume_refusal
 from .price_history import PriceHistoryCollector, price_history_summary, sanitize_price_history
-from .crypto_observation import (CryptoQuoteReader, CryptoWatchCollector,
-                                 sanitize_crypto_watch)
+from .crypto_observation import CryptoQuoteReader, sanitize_crypto_watch
 from .forex_observation import (ForexWatchCollector, forex_watch_summary,
                                 sanitize_forex_watch)
 from .oanda import OandaPracticeClient
@@ -131,8 +131,9 @@ class StockPaperClient(PaperClient):
 
 class _ReadOnlyProvider:
     """Also deny mutations on injected providers at the session boundary."""
-    _reads = frozenset({"account", "positions", "open_orders", "order_by_client_id",
-                        "calendar", "snapshots", "bars", "observation_bars", "activity_page"})
+    _reads = frozenset({"account", "positions", "open_orders", "order_by_client_id", "crypto_assets",
+                        "calendar", "snapshots", "bars", "observation_bars", "activity_page",
+                        "activity_order_identity", "historical_crypto_order_page", "historical_crypto_fill_page"})
 
     def __init__(self, provider, stop_event):
         self._provider, self._stop = provider, stop_event
@@ -183,38 +184,49 @@ def auto_baseline_path(config):
     return str(Path(config.db_path).resolve().parent / AUTO_BASELINE_NAME)
 
 
-def auto_opening_baseline(config, provider, *, account_id, batch):
+def auto_opening_baseline(config, provider, *, account_id, batch, broker_account=None):
     """ACCOUNTING_BASELINE_AUTO: an EMPTY opening inventory, proven by the broker, or None.
 
-    Proof (all required, all read from the paper broker with the worker's keys):
-    the activity scan since ACCOUNTING_HISTORY_START is exhausted with no
-    blockers and contains NO fills of any asset class (equity or crypto), and
-    the account has zero positions and zero open orders right now. Flat now
-    plus no fills since the start means the inventory at the start was empty.
-    The proof is written once to ``accounting-baseline.auto.json`` next to the
-    journal and then read back through ``_baseline`` (account and start must
-    match), so later trades do not undo it. Anything else returns None and the
-    ledger keeps ``opening_inventory_unproven``. Never overwrites a file.
+    Require an exhausted, unblocked activity scan. An anchor strictly before
+    the bound paper account was created proves empty opening lots even when
+    trades already occurred. Otherwise require no trading activity since the
+    anchor and no current positions or open orders, as before.
+    The creation proof is carried in the ledger batch itself. A flat-account
+    proof is written once to ``accounting-baseline.auto.json`` next to the
+    journal and then read back through ``_baseline``. No file is overwritten.
     """
     if not config.accounting_baseline_auto or config.accounting_baseline_path:
         return None
     path = Path(auto_baseline_path(config))
     window_start = batch.coverage.get("window_start")
+    saved_baseline_invalid = False
     if path.exists():
         try:
             return _baseline(str(path), account_id=account_id, window_start=window_start)
         except ObservationError:
-            print("accounting: auto baseline on disk does not match this account/start; "
-                  "opening inventory stays unproven", flush=True)
-            return None
+            saved_baseline_invalid = True
     coverage = batch.coverage
     if coverage.get("activity_pages_exhausted") is not True or coverage.get("blockers"):
         return None
     if coverage.get("environment") != "paper" or coverage.get("account_id") != account_id:
         return None
+    value = {"schema_version": "1.0", "account_id": account_id, "environment": "paper",
+             "window_start": window_start, "opening_lots": []}
+    if broker_account is not None:
+        try:
+            created, created_ns = timestamp_parts(broker_account.get("created_at"))
+            if (_account_identity(broker_account) == account_id
+                    and timestamp_parts(window_start)[1] < created_ns <= timestamp_parts(coverage["window_end"])[1]):
+                return {**value, "evidence": f"auto: bound paper account created at {created}, after anchor {window_start}."}
+        except (ObservationError, AttributeError, KeyError, ValueError, TypeError, OverflowError):
+            pass
+    if saved_baseline_invalid:
+        print("accounting: auto baseline on disk does not match this account/start; "
+              "opening inventory stays unproven", flush=True)
+        return None
     observations = list(getattr(batch, "observations", ()) or ())
     if batch.records or any(o.activity_type in {"FILL", "FEE", "CFEE"} or o.kind != "cash" for o in observations):
-        return None  # any fill/fee (stock or crypto) or unclassified activity: no automatic claim
+        return None
     try:
         positions = provider.positions()
         orders = provider.open_orders()
@@ -222,11 +234,9 @@ def auto_opening_baseline(config, provider, *, account_id, batch):
         return None
     if not isinstance(positions, list) or not isinstance(orders, list) or positions or orders:
         return None
-    value = {"schema_version": "1.0", "account_id": account_id, "environment": "paper",
-             "window_start": window_start, "opening_lots": [],
-             "evidence": ("auto: paper broker showed 0 positions, 0 open orders and 0 fills "
-                          f"(all asset classes) from {window_start} to {coverage.get('window_end')} "
-                          f"({len(observations)} non-trade cash activities); empty opening inventory.")}
+    value["evidence"] = ("auto: paper broker showed 0 positions, 0 open orders and 0 fills "
+                         f"(all asset classes) from {window_start} to {coverage.get('window_end')} "
+                         f"({len(observations)} non-trade cash activities); empty opening inventory.")
     tmp = path.with_name(path.name + ".tmp")
     try:
         with open(tmp, "x", encoding="utf-8") as handle:
@@ -363,9 +373,15 @@ class ObservationWorker:
         self.history_collector = (None if snapshot_builder is not None else
             price_history_collector or PriceHistoryCollector(self.provider, config, clock=self.clock))
         # Crypto is opt-in and never enters the stock strategy snapshot builder.
-        self.crypto_collector = (crypto_collector or CryptoWatchCollector(
-            CryptoQuoteReader(config), pairs=config.crypto_watchlist, clock=self.clock)
-            if config.crypto_watchlist else None)
+        from .crypto_discovery import DynamicCryptoWatchCollector, PaperCryptoUniverse
+        crypto_configured = bool(config.crypto_paper_execution_enabled or config.crypto_watchlist
+                                 or config.crypto_uses_catalog or crypto_collector is not None)
+        self.crypto_universe = getattr(crypto_collector, "universe", None)
+        if self.crypto_universe is None and crypto_configured:
+            self.crypto_universe = PaperCryptoUniverse(config, clock=self.clock)
+        self.crypto_collector = crypto_collector or (
+            DynamicCryptoWatchCollector(config, universe=self.crypto_universe, clock=self.clock,
+                                        sticky=self._crypto_open_pairs) if crypto_configured else None)
         # Forex is opt-in practice observation and never enters the stock strategy builder.
         self.forex_collector = (forex_collector or ForexWatchCollector(
             OandaPracticeClient(config), pairs=config.forex_watchlist, clock=self.clock)
@@ -381,7 +397,7 @@ class ObservationWorker:
             from .day_trade_session import DayTradeEquitySession
             self.day_trade = DayTradeEquitySession(
                 config, self.provider, self.session.journal, clock=self.clock,
-                execution_guard=lambda: not self.stop_event.is_set())
+                execution_guard=lambda: not self.stop_event.is_set(), advisor=self.session.advisor)
             self.session.external_exposure = self.day_trade.exposure
         cloud = (config.supabase_url, config.supabase_service_role_key, config.owner_user_id)
         self.publisher = publisher if publisher is not None else (Publisher(config, clock=self.clock) if all(cloud) else None)
@@ -472,7 +488,7 @@ class ObservationWorker:
             print(f"paper account bound: id={identity} number={number}", flush=True)
         return identity
 
-    def _accounting(self, account_id, cycle_id, started_at):
+    def _accounting(self, account_id, cycle_id, started_at, *, broker_account=None):
         if not self.config.accounting_history_start:
             return {"complete": False, "fees": None, "realized_pnl": None,
                     "blockers": ["accounting_history_start_missing"]}, None
@@ -488,16 +504,29 @@ class ObservationWorker:
                     account_id=account_id, window_start=coverage["window_start"])
         elif self.config.accounting_baseline_auto and self._baseline_cache is None:
             self._baseline_cache = auto_opening_baseline(self.config, self.provider,
-                                                         account_id=account_id, batch=imported)
+                                                         account_id=account_id, batch=imported,
+                                                         broker_account=broker_account if self.stock_execution else None)
         if self._baseline_cache is not None:
             coverage["opening_lots_complete"] = True
             coverage["opening_lots"] = self._baseline_cache["opening_lots"]
             coverage["opening_evidence"] = self._baseline_cache["evidence"]
+        certification = None
+        if self.stock_execution:
+            # Use this same batch for display and for orders. Re-reading a
+            # separate raw batch before certification wastes the ledger budget.
+            certification = certify_import(self.provider, imported, account_id=account_id,
+                after=self.config.accounting_history_start, until=started_at.isoformat(),
+                opening_lots=coverage["opening_lots"] if coverage["opening_lots_complete"] else None,
+                fetch=self.fetch_activities)
+            coverage = apply_certification(coverage, certification)
         ledger = AccountingLedger(self.config.db_path, account_id=account_id)
         receipt = ledger.ingest_batch(imported.records, batch_id=cycle_id, coverage=coverage)
         snapshot = ledger.snapshot(session_date=self.clock().astimezone(NY).date().isoformat(),
             now=self.clock(), cost_policy=self.config.accounting_cost_policy,
             max_age_seconds=PAPER_SESSION_LEDGER_MAX_AGE_SECONDS if self.stock_execution else 5).to_dict()
+        if certification is not None:
+            snapshot["completeness_certification"] = certification.to_dict()
+            snapshot["blockers"] = list(dict.fromkeys([*snapshot["blockers"], *certification.reasons]))
         return snapshot, {"record_count": len(imported.records), "receipt": receipt,
                           "activity_pages_exhausted": imported.coverage.get("activity_pages_exhausted") is True}
 
@@ -558,6 +587,32 @@ class ObservationWorker:
             return []
         return self.publisher.acknowledge_halts(self.journal)
 
+    def _crypto_orphan_commands(self, broker_account, account_id):
+        """Run a pending administrative recovery before accounting or order evaluation."""
+        if (not callable(getattr(self.publisher, "request", None))
+                or self.journal.kill_switch().get("enabled") is not True):
+            return []
+        from .crypto_orphans import process_commands
+        from .paper_runtime import paper_account_confirmed
+        if not paper_account_confirmed(broker_account):
+            return [{"outcome": "reconcile_paper_account_unverified"}]
+
+        def publish_report(report):
+            if report.get("outcome") == "applied":
+                # Rehydrate the durable book on the next crypto cycle. The
+                # retained latch prevents a submission during recovery.
+                self._crypto_paper_loop = None
+            published = self.paper_run_logger.append_event(
+                kind="crypto_reconciliation", event_key="crypto-orphan-reconciliation:" + report["command_id"],
+                payload={"reason": "crypto_orphan_reconciliation", "report": report},
+                occurred_at=report["observed_at"])
+            if published is not True:
+                raise ObservationError("crypto_reconciliation_report_publication_unavailable")
+
+        return process_commands(self.publisher, self.journal, self.provider, self.config,
+                                account_id=account_id, clock=self.clock, before_publish=publish_report,
+                                quote_reader=CryptoQuoteReader(self.config))
+
     def _resumes(self, *, broker_verified, halt_seen):
         """Authenticated paper resume requests; absent channel means no change."""
         process = getattr(self.publisher, "process_resumes", None)
@@ -565,10 +620,15 @@ class ObservationWorker:
             return []
         now = self.clock()
 
-        def precheck(created_at):
+        def precheck(created_at, *, exits_only=False):
             return resume_refusal(self.config, self.journal, broker_verified=broker_verified,
-                                  halt_seen=halt_seen, created_at=created_at, now=now)
+                                  halt_seen=halt_seen, created_at=created_at, now=now, exits_only=exits_only)
         try:
+            process_exits = getattr(self.publisher, "process_crypto_exit_resumes", None)
+            if callable(process_exits) and self.journal.kill_switch().get("enabled") is True:
+                exits = process_exits(self.journal, lambda issued: precheck(issued, exits_only=True))
+                if exits:
+                    return [{"id": ident, "outcome": outcome} for ident, outcome in exits]
             return [{"id": ident, "outcome": outcome} for ident, outcome in process(self.journal, precheck)]
         except Exception:
             return [{"id": None, "outcome": "resume_channel_unavailable"}]
@@ -585,30 +645,46 @@ class ObservationWorker:
         except (ValueError, TypeError, KeyError, ArithmeticError, UnicodeError, RecursionError):
             return None
 
+    def _crypto_allowed_pairs(self):
+        collector = self.crypto_collector
+        current = getattr(collector, "current_pairs", None)
+        return tuple(current()) if callable(current) else tuple(self.config.crypto_watchlist)
+
     def _crypto_state(self, report, *, now):
-        if report is None or not self.config.crypto_watchlist:
+        if report is None:
             return None
         try:
-            return sanitize_crypto_watch(report, allowed_pairs=self.config.crypto_watchlist, now=now)
+            return sanitize_crypto_watch(report, allowed_pairs=self._crypto_allowed_pairs(), now=now,
+                                         allow_unbounded=callable(getattr(self.crypto_collector, "current_pairs", None)))
         except (ValueError, TypeError, KeyError, ArithmeticError, UnicodeError, RecursionError):
             return None
+
+    def _ensure_crypto_paper_loop(self):
+        if getattr(self.config, "crypto_paper_execution_enabled", False) is not True:
+            return None
+        if getattr(self, "_crypto_paper_loop", None) is None:
+            from .crypto_paper_loop import CryptoPaperLoop
+            from .ai_paper_trader import build_ai_crypto_loop
+            transport = getattr(self, "crypto_order_transport", None)
+            self._crypto_paper_loop = build_ai_crypto_loop(
+                self.config, journal=self.journal, clock=self.clock, transport=transport,
+            ) or CryptoPaperLoop(self.config, journal=self.journal, clock=self.clock, transport=transport)
+        self._crypto_paper_loop.universe = getattr(self, "crypto_universe", None)
+        return self._crypto_paper_loop
+
+    def _crypto_open_pairs(self):
+        loop = self._ensure_crypto_paper_loop()
+        return loop.open_pairs() if loop is not None else ()
 
     def _maybe_crypto_paper(self, watch):
         """Run one paper-crypto decision. A false flag leaves the cycle unchanged."""
         if getattr(self.config, "crypto_paper_execution_enabled", False) is not True:
             return None
         try:
-            from .crypto_paper_loop import CryptoPaperLoop
-            if getattr(self, "_crypto_paper_loop", None) is None:
-                # AI_ADVISOR_MODE=paper_execute (reviewed in the hash) swaps in
-                # the Gemini-driven loop; it submits through the same client.
-                from .ai_paper_trader import build_ai_crypto_loop
-                transport = getattr(self, "crypto_order_transport", None)
-                self._crypto_paper_loop = build_ai_crypto_loop(
-                    self.config, journal=self.journal, clock=self.clock, transport=transport,
-                ) or CryptoPaperLoop(
-                    self.config, journal=self.journal, clock=self.clock, transport=transport)
-            return self._crypto_paper_loop.cycle(watch)
+            loop = ObservationWorker._ensure_crypto_paper_loop(self)
+            if crypto_exits_permitted(self.journal):
+                return loop.cycle(watch, exits_only=True)
+            return loop.cycle(watch)
         except Exception:
             return {"enabled": True, "orders_submitted": 0,
                     "skipped": "crypto_paper_cycle_failed", "decisions": [],
@@ -642,12 +718,26 @@ class ObservationWorker:
                 "blockers": [] if self.stock_execution else ["observation_runtime_cannot_execute_orders"],
                 "acknowledged_commands": [], "error_code": None}
             stage = "command_dispatch"
-            command_poll = "before_evaluation"
+            crypto_account_verified = False
+            initial_poll_ok = evaluation_complete = recovery_active = False
+            self._crypto_reconciliation_status = None
             try:
                 result["acknowledged_commands"].extend(self._commands())
+                initial_poll_ok = True
                 stage = "paper_account_check"
                 checked_at = self.clock()
-                account_id = self._bind_account(self.provider.account())
+                broker_account = self.provider.account()
+                account_id = self._bind_account(broker_account)
+                from .paper_runtime import paper_account_confirmed
+                crypto_account_verified = paper_account_confirmed(broker_account)
+                result["crypto_orphan_reconciliations"] = self._crypto_orphan_commands(broker_account, account_id)
+                from .crypto_orphans import recovery_blocks_orders
+                recovery_active = recovery_blocks_orders(result["crypto_orphan_reconciliations"])
+                if result["crypto_orphan_reconciliations"]:
+                    self._crypto_reconciliation_status = result["crypto_orphan_reconciliations"][0].get("outcome")
+                    if self._crypto_reconciliation_status in {"crypto_reconciliation_schema_missing",
+                                                              "reconcile_channel_unavailable"}:
+                        result["blockers"].append(self._crypto_reconciliation_status)
                 # Account identity alone is not the full worker read contract.
                 # Verification becomes true after the session also reads current
                 # positions and open orders successfully.
@@ -664,13 +754,6 @@ class ObservationWorker:
                 result["data_feed"] = data
                 result["market_watch"] = watch
                 result["blockers"].extend(blockers)
-                if self.crypto_collector is not None and not self.stop_event.is_set():
-                    # Separate GET-only quote source; crypto failure cannot fail stock reads.
-                    try:
-                        result["crypto_watch"] = self.crypto_collector.collect()
-                    except (RuntimeError, ValueError, TypeError, KeyError, OSError, ArithmeticError):
-                        result["crypto_watch"] = None
-                        result["blockers"].append("crypto_watch_unavailable")
                 if self.forex_collector is not None and not self.stop_event.is_set():
                     # Separate GET-only practice pricing; forex failure cannot fail stock reads.
                     try:
@@ -679,11 +762,19 @@ class ObservationWorker:
                         result["forex_watch"] = None
                         result["blockers"].append("forex_watch_unavailable")
                 stage = "activity_accounting"
-                ledger, receipt = self._accounting(account_id, cycle_id, self.clock())
-                result["accounting"] = {k: deepcopy(v) for k, v in ledger.items()
-                    if k not in {"open_lots", "matches", "revisions", "coverage", "evidence"}}
+                try:
+                    ledger, receipt = self._accounting(account_id, cycle_id, self.clock(), broker_account=broker_account)
+                except (ActivityImportError, ObservationError, RuntimeError, ValueError, OSError) as exc:
+                    if not self.stock_execution:
+                        raise
+                    # Missing or delayed accounting must not hide scanner or
+                    # candle diagnostics. Execution still requires a ledger.
+                    reason = exc.code if isinstance(exc, ActivityImportError) else (
+                        "accounting_baseline_invalid_or_mismatched" if isinstance(exc, ObservationError)
+                        else "session_ledger_unavailable")
+                    ledger = {"complete": False, "fees": None, "realized_pnl": None, "blockers": [reason]}
+                    receipt = None
                 result["accounting_import"] = receipt
-                result["blockers"].extend(ledger.get("blockers", []))
                 stage = "session_evaluation"
                 # serve-observe stays execute=False. The read-only provider is a
                 # second boundary. No config value can arm that command.
@@ -695,25 +786,27 @@ class ObservationWorker:
                     return paper_session_ledger_valid(candidate, self.clock(), account_id=account_id)
 
                 if self.stock_execution:
-                    from .paper_runtime import evaluate_paper_gates, production_session_ledger
-                    reason, active = evaluate_paper_gates(
-                        self.config, self.provider, self.journal,
-                        broker_url=self.broker_url, broker_url_error=self.broker_url_error)
+                    if recovery_active:
+                        reason, active = "crypto_reconciliation_in_progress", False
+                    else:
+                        from .paper_runtime import evaluate_paper_gates
+                        reason, active = evaluate_paper_gates(
+                            self.config, self.provider, self.journal,
+                            broker_url=self.broker_url, broker_url_error=self.broker_url_error)
                     execute = bool(active)
                     if active:
                         candidate = ledger if ledger_ready(ledger) else None
                         if candidate is None and self._session_ledger_factory is not None:
                             candidate = self._session_ledger_factory()
-                        if candidate is None or not ledger_ready(candidate):
-                            produced = production_session_ledger(self.config, self.provider, self.clock)
-                            if ledger_ready(produced):
-                                candidate = produced
                         if not ledger_ready(candidate):
                             reason, active, execute = "session_ledger_incomplete", False, False
                         else:
                             session_ledger = candidate
                     self.execution_reason = reason
                     self.paper_execution_active = bool(active and execute)
+                result["accounting"] = {k: deepcopy(v) for k, v in session_ledger.items()
+                    if k not in {"open_lots", "matches", "revisions", "coverage", "evidence"}}
+                result["blockers"].extend(session_ledger.get("blockers", []))
                 if self._strategy_builder is not None:
                     self._strategy_builder.last_error = None
                 market_skip_reason = next((code for code in blockers if code in
@@ -731,8 +824,14 @@ class ObservationWorker:
                     self._stock_strategy_status = _strategy_summary(
                         session, snapshots_requested=snapshots is None,
                         builder=self._strategy_builder, checked_at=self.clock().isoformat())
+                    self._stock_strategy_status["ledger"] = {
+                        "ready": ledger_ready(session_ledger),
+                        "as_of": session_ledger.get("as_of"),
+                        "blockers": list(session_ledger.get("blockers") or []),
+                    }
                 if self.day_trade is not None:
                     try:
+                        self.day_trade.advisor = self.session.advisor
                         result["day_trade"] = self.day_trade.cycle(
                             execute=bool(execute), session_ledger=session_ledger if ledger_ready(session_ledger) else None)
                     except Exception:
@@ -751,6 +850,7 @@ class ObservationWorker:
                         result["blockers"].append(self.execution_reason)
                 result["blockers"].extend(session.get("errors", []))
                 if session.get("broker_account_id") not in {None, account_id}:
+                    crypto_account_verified = False
                     result["broker"] = {"verified": False, "checked_at": None}
                     raise ObservationError("paper_account_changed_during_cycle")
                 if session.get("connected") is True and session.get("broker_account_id") == account_id and session.get("broker_account_verified") is True:
@@ -758,13 +858,7 @@ class ObservationWorker:
                     result["broker"]["checked_at"] = session["broker_checked_at"]
                 elif session.get("broker_account_verified") is False:
                     result["broker"] = {"verified": False, "checked_at": None}
-                stage = "command_dispatch"
-                command_poll = "after_evaluation"
-                halts_before = len(result["acknowledged_commands"])
-                result["acknowledged_commands"].extend(self._commands())
-                result["resume_requests"] = self._resumes(
-                    broker_verified=result["broker"]["verified"] is True,
-                    halt_seen=len(result["acknowledged_commands"]) > 0 or halts_before > 0)
+                evaluation_complete = True
             except (RuntimeError, ValueError, TypeError, KeyError, OSError, ArithmeticError) as exc:
                 result["error_code"] = stage + "_failed"
                 result["blockers"].append(result["error_code"])
@@ -775,13 +869,46 @@ class ObservationWorker:
                     result["execution_reason"] = self.execution_reason
                     result["paper_execution_active"] = False
                 if stage == "paper_account_check":
+                    crypto_account_verified = False
                     result["broker"] = {"verified": False, "checked_at": None}
                 if stage == "command_dispatch":
-                    result["command_dispatch_error"] = {"poll": command_poll, **dispatch_error_detail(exc)}
+                    result["command_dispatch_error"] = {"poll": "before_evaluation", **dispatch_error_detail(exc)}
+            if self.crypto_collector is not None and not self.stop_event.is_set():
+                # Collect after stock evaluation so a stock outage cannot
+                # suppress the crypto rank or consume the quote freshness budget.
+                try:
+                    result["crypto_watch"] = self.crypto_collector.collect()
+                except (RuntimeError, ValueError, TypeError, KeyError, OSError, ArithmeticError):
+                    result["crypto_watch"] = None
+                    result["blockers"].append("crypto_watch_unavailable")
+            rank_status = getattr(getattr(self, "crypto_universe", None), "rank_status", None)
+            if isinstance(rank_status, dict) and rank_status:
+                result["crypto_scan"] = dict(rank_status)
+            if evaluation_complete or (initial_poll_ok and crypto_account_verified
+                                       and self.config.crypto_paper_execution_enabled):
+                try:
+                    result["acknowledged_commands"].extend(self._commands())
+                    if evaluation_complete and recovery_active:
+                        result["resume_requests"] = [{"id": None, "outcome": "resume_deferred_for_crypto_reconciliation"}]
+                    elif evaluation_complete:
+                        result["resume_requests"] = self._resumes(
+                            broker_verified=result["broker"]["verified"] is True,
+                            halt_seen=bool(result["acknowledged_commands"]))
+                except (RuntimeError, ValueError, TypeError, KeyError, OSError, ArithmeticError) as exc:
+                    poll = "after_evaluation" if evaluation_complete else "before_crypto"
+                    result["command_dispatch_error"] = {"poll": poll, **dispatch_error_detail(exc)}
+                    result["blockers"].append("command_dispatch_failed")
+                    if evaluation_complete:
+                        result["error_code"] = "command_dispatch_failed"
+                        if self.stock_execution:
+                            self.paper_execution_active = False
+                            self.execution_reason = "command_dispatch_failed"
+                            result.update(execution_enabled=False, paper_execution_active=False,
+                                          execution_reason=self.execution_reason)
             result["halted"] = bool(self.journal.kill_switch().get("enabled"))
             result["kill_switch"] = control_report(self.journal)
+            result["crypto_exits_only"] = crypto_exits_permitted(self.journal)
             result["paper_config"] = config_report(self.config)
-            result["completed_at"] = self.clock().isoformat()
             if result["market_watch"] is not None:
                 # Account/session reads may take time after quote receipt. Keep
                 # the original timestamps and expire rows before every mirror.
@@ -790,17 +917,25 @@ class ObservationWorker:
                     max_age_seconds=self.config.quote_max_age_seconds)
                 result["data_feed"] = market_data_evidence(result["market_watch"])
             result["price_history"] = self._history_state(result["price_history"], now=self.clock(), watch=result["market_watch"])
-            if "crypto_watch" in result:
-                result["crypto_watch"] = self._crypto_state(result["crypto_watch"], now=self.clock())
             if "forex_watch" in result:
                 result["forex_watch"] = self._forex_state(result["forex_watch"], now=self.clock())
+            if result.get("crypto_watch") is not None:
+                try:
+                    result["crypto_watch"] = self._crypto_state(result["crypto_watch"], now=self.clock())
+                except (RuntimeError, ValueError, TypeError, KeyError, OSError, ArithmeticError):
+                    result["crypto_watch"] = None
+                    result["blockers"].append("crypto_watch_unavailable")
             # One crypto pass per cycle, on this journal. The standalone
             # crypto_paper_loop timer is not started. Stock orders, when
             # serve-paper armed them, already used the same kill latch.
-            if "command_dispatch_error" not in result:
-                crypto_paper = self._maybe_crypto_paper(result.get("crypto_watch"))
-                if crypto_paper is not None:
-                    result["crypto_paper"] = crypto_paper
+            if "command_dispatch_error" not in result and not self.stop_event.is_set() and not recovery_active:
+                if crypto_account_verified:
+                    crypto_paper = self._maybe_crypto_paper(result.get("crypto_watch"))
+                    if crypto_paper is not None:
+                        result["crypto_paper"] = crypto_paper
+                elif self.config.crypto_paper_execution_enabled:
+                    result["blockers"].append("crypto_paper_account_unverified")
+            result["completed_at"] = self.clock().isoformat()
             result["blockers"] = sorted(set(result["blockers"]))
             result["acknowledged_commands"] = sorted(set(result["acknowledged_commands"]))
             if self.publisher is not None:
@@ -873,7 +1008,8 @@ class ObservationWorker:
                 "paper_reconciled": bool(current and broker and data and latest.get("session")
                     and latest["session"].get("reconciled")
                     and _fresh(latest["session"].get("broker_checked_at"), now, 5)
-                    and _fresh(latest["accounting"].get("as_of"), now, 5)),
+                    and (paper_session_ledger_valid(latest["accounting"], now, account_id=self._account_id)
+                         if self.stock_execution else _fresh(latest["accounting"].get("as_of"), now, 5))),
                 "paper_execution_running": bool(self.stock_execution and self.execution_status()["paper_execution_active"]),
                 "latest_cycle": latest}
 
@@ -885,8 +1021,11 @@ class ObservationWorker:
 
     def execution_status(self):
         """Health fields. serve-observe stays inactive even if the flag env is true."""
+        recovery_status = {"crypto_reconciliation_status": getattr(self, "_crypto_reconciliation_status", None),
+                           "crypto_exits_only": crypto_exits_permitted(self.journal)}
         if not self.stock_execution:
             return {
+                **recovery_status,
                 "paper_trading_enabled": bool(self.config.paper_enabled),
                 "paper_execution_active": False,
                 "execution_reason": "observation_runtime_cannot_execute_orders",
@@ -898,6 +1037,7 @@ class ObservationWorker:
         orders = self._acknowledged_stock_orders()
         self.orders_submitted = orders
         status = {
+            **recovery_status,
             "paper_trading_enabled": bool(self.config.paper_enabled),
             "paper_execution_active": bool(self._active and self.paper_execution_active and not self.stop_event.is_set()),
             "execution_reason": self.execution_reason,
@@ -911,6 +1051,8 @@ class ObservationWorker:
             status["day_trade_session"] = {
                 "profile": last.get("profile"), "active": bool(last.get("active")),
                 "blockers": list(last.get("blockers") or []), "errors": list(last.get("errors") or [])[:10],
+                "entry_blockers": list(last.get("entry_blockers") or []),
+                "candle_decisions": last.get("candle_decisions", 0),
                 "orders_submitted": len(self.day_trade.journal.events(event_type="day_trade_order_acknowledged")),
             }
             scan = getattr(self.day_trade, "scan_summary", None)

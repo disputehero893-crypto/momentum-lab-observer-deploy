@@ -1,0 +1,32 @@
+{
+  "date": "2026-12-05",
+  "base_commit": "ec32ffe958ca95fb1ec68718fcb099bc8e698e2d",
+  "scope": "paper exploration and shared Gemini execution memory",
+  "command": "cd worker && python -m unittest discover -s tests",
+  "tests_run": 1390,
+  "failures": 0,
+  "errors": 0,
+  "result": "OK",
+  "duration_seconds": 12.872,
+  "diff_whitespace_check": "passed",
+  "verification_kind": "offline unit and injected integration tests",
+  "live_trading_enabled": false,
+  "broker_orders_placed_during_implementation": false,
+  "render_environment_changed": false,
+  "journal_or_manual_stop_changed": false,
+  "hosted_acceptance": "not performed: connected Render account cannot access active workspace and browser dashboard remained blank",
+  "new_coverage": [
+    "broker-supported USD crypto discovery without fixed coin or top-N caps",
+    "single-letter and 32-character crypto bases",
+    "eight Gemini paper orders in one cycle",
+    "verified paper capital allocation without fabricated sizing history",
+    "legacy loss, confidence, dollar and position veto removal in exploration",
+    "known rejected sells versus uncertain and partially filled exits",
+    "shared stock and crypto outcome retrieval",
+    "stock entry and exit context recovery after restart",
+    "cumulative partial fills and journal replay without duplicate outcomes",
+    "unknown costs, authoritative fees and simulated-fee labeling",
+    "live host and mode refusal, manual stops and duplicate protection",
+    "legacy defaults and configuration fingerprints"
+  ]
+}

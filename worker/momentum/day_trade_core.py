@@ -129,10 +129,11 @@ class SessionClock:
     """
     session_date: date
     close: time = REGULAR_CLOSE
+    paper_exploration_enabled: bool = False
 
     @classmethod
-    def for_day(cls, day: date, close: time | None = None) -> "SessionClock":
-        return cls(day, close or KNOWN_EARLY_CLOSES.get(day, REGULAR_CLOSE))
+    def for_day(cls, day: date, close: time | None = None, *, paper_exploration_enabled=False) -> "SessionClock":
+        return cls(day, close or KNOWN_EARLY_CLOSES.get(day, REGULAR_CLOSE), paper_exploration_enabled)
 
     @property
     def early_close(self) -> bool:

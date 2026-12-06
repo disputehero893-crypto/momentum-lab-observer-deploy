@@ -328,6 +328,39 @@ class SubmitGuardTests(unittest.TestCase):
             self._submit(dict(self.intent, qty=100, entry_limit="10.01"))
         self._no_post()
 
+    def test_exploration_adapter_rechecks_notional_risk_slot_and_freshness(self):
+        cfg = replace(self.cfg, paper_exploration_enabled=True)
+        self.venue.client.config = replace(cfg, paper_reviewed_config_hash=cfg.review_hash())
+        self.intent, self.quote = approved(self.venue)
+        with self.assertRaisesRegex(PaperDisabled, "notional cap exceeded"):
+            self._submit(dict(self.intent, qty=150))
+        with self.assertRaisesRegex(PaperDisabled, "planned risk cap exceeded"):
+            self._submit(dict(self.intent, qty=50, stop_price="8.00"))
+        with patch.object(self.venue.client, "positions", return_value=[{"symbol": "FAKE", "qty": "1"}]):
+            with self.assertRaisesRegex(PaperDisabled, "equity slot is already occupied"):
+                self._submit()
+        with self.assertRaisesRegex(PaperDisabled, "Quote stale"):
+            self._submit(quote=dict(self.quote, timestamp="2026-10-16T13:00:00+00:00"))
+        self._no_post()
+
+    def test_equity_buy_replacement_cannot_increase_risk_or_bypass_halt(self):
+        order = self._submit()
+        with self.assertRaisesRegex(PaperDisabled, "may only reduce existing risk"):
+            self.venue.client.replace(order, self.journal, "paper-test", limit_price="10.00")
+        self.venue.orders[order["client_order_id"]]["qty"] = "1000"
+        with self.assertRaisesRegex(PaperDisabled, "notional cap exceeded"):
+            self.venue.client.replace(order, self.journal, "paper-test", qty=500)
+        self.journal.set_kill_switch(True, "operator test", request_id="adapter-test")
+        with self.assertRaisesRegex(PaperDisabled, "durably halted"):
+            self.venue.client.replace(order, self.journal, "paper-test", limit_price="9.80")
+        self.assertFalse(any(c["method"] == "PATCH" for c in self.venue.calls))
+
+    def test_equity_buy_cannot_bypass_halt_with_permissive_callback(self):
+        self.journal.set_kill_switch(True, "operator test", request_id="adapter-test")
+        with self.assertRaisesRegex(PaperDisabled, "durably halted"):
+            self._submit()
+        self._no_post()
+
     def test_prior_attempt_without_visible_order_blocks_resubmission(self):
         client_id = PaperClient.client_order_id(self.intent)
         self.journal.append("paper-test", "paper_order_requested", {"client_order_id": client_id},

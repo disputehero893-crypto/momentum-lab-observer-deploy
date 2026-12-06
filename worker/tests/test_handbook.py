@@ -96,11 +96,14 @@ class HandbookMatchesCodeTests(unittest.TestCase):
         self.assertTrue(ForexRiskConfig().require_stop_loss)                         # RG-02
         self.assertEqual(RiskLimits().max_daily_loss, Decimal("50"))                 # RG-04
 
-    def test_handbook_is_not_wired_into_trading_or_the_hash(self):
+    def test_legacy_handbook_cannot_override_deterministic_trading(self):
         for name in ("config.py", "risk.py", "strategy.py", "session.py", "paper_risk.py",
                      "forex_risk.py", "crypto_paper_strategy.py", "crypto_paper_loop.py", "presets.py"):
             text = (WORKER / "momentum" / name).read_text(encoding="utf-8")
-            self.assertNotIn("handbook", text, name)
+            # Exploration hashes its versioned learning policy. The historical
+            # handbook's fixed caps must not become deterministic order gates.
+            self.assertNotIn("handbook_prompt_summary", text, name)
+            self.assertNotIn("load_handbook(", text, name)
 
 
 class HandbookPromptTests(unittest.TestCase):

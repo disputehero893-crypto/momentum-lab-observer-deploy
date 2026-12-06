@@ -32,6 +32,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from hashlib import sha256
+import json
 from typing import Any, Mapping
 
 from . import candle_patterns as cp
@@ -46,11 +47,11 @@ GLOBAL_MAX_OPEN_STOCK_POSITIONS = 1
 ALLOWED_FEEDS = ("iex", "sip")
 
 
-def provider_blockers(providers: ProviderSet | None, data_feed: str) -> list[str]:
+def provider_blockers(providers: ProviderSet | None, data_feed: str, *, paper_exploration_enabled=False) -> list[str]:
     """Float and a gainers scanner are required; news is optional (catalyst when available)."""
     providers = providers or ProviderSet()
     reasons = []
-    if not isinstance(providers.float_provider, FloatProvider):
+    if not paper_exploration_enabled and not isinstance(providers.float_provider, FloatProvider):
         reasons.append("float_provider_missing")
     if not isinstance(providers.gainers_scanner, GainersScanner):
         reasons.append("gainers_scanner_missing")
@@ -61,6 +62,7 @@ def provider_blockers(providers: ProviderSet | None, data_feed: str) -> list[str
 
 @dataclass(frozen=True)
 class CandleIexV1Params:
+    paper_exploration_enabled: bool = False
     # Scanner gate (Ross's five factors, RVOL made IEX-relative)
     min_price: Decimal = Decimal("2")
     max_price: Decimal = Decimal("20")
@@ -101,6 +103,8 @@ class CandleIexV1Params:
     regular_session_only: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.paper_exploration_enabled) is not bool:
+            raise ValueError("paper_exploration_enabled must be a boolean")
         if not self.regular_session_only:
             raise ValueError(f"{PROFILE_ID} is regular-session only in paper")
         if self.min_price <= 0 or self.max_price <= self.min_price:
@@ -114,7 +118,10 @@ class CandleIexV1Params:
 
     @property
     def config_id(self) -> str:
-        return config_fingerprint(self)
+        settings = asdict(self)
+        if not self.paper_exploration_enabled:
+            settings.pop("paper_exploration_enabled")
+        return sha256(json.dumps(plain(settings), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _t(text: str) -> time:
@@ -139,7 +146,7 @@ def candle_caps(params: CandleIexV1Params, risk_config: Any) -> CandleCaps:
     return CandleCaps(
         per_trade_risk=min(params.per_trade_risk, d(risk_config.per_trade_risk)),
         daily_loss=min(params.daily_max_loss, d(risk_config.max_daily_loss)),
-        max_notional=d(risk_config.max_notional),
+        max_notional=min(Decimal("1000"), d(risk_config.max_notional)),
         max_simultaneous=GLOBAL_MAX_OPEN_STOCK_POSITIONS,
         max_shares=int(risk_config.max_shares),
         cost_floor=max(Decimal("0.02"), d(risk_config.execution_allowance_per_share)),
@@ -147,7 +154,7 @@ def candle_caps(params: CandleIexV1Params, risk_config: Any) -> CandleCaps:
 
 
 def candidate_gate(row: ScannerRow, float_shares: int | None, catalyst: Catalyst | None, as_of: datetime,
-                   params: CandleIexV1Params) -> tuple[bool, list[str], dict]:
+                   params: CandleIexV1Params, *, enforce_verified_float=False) -> tuple[bool, list[str], dict]:
     """Price, float, gain, IEX pace RVOL and (policy-dependent) catalyst."""
     reasons = []
     if not (params.min_price <= row.last <= params.max_price):
@@ -168,6 +175,12 @@ def candidate_gate(row: ScannerRow, float_shares: int | None, catalyst: Catalyst
     info = {"rank": row.rank, "float_shares": float_shares, "iex_rvol_raw": row.rvol, "iex_pace_rvol": pace,
             "fresh_catalyst": fresh,
             "catalyst": None if catalyst is None else {"headline": catalyst.headline, "source": catalyst.source}}
+    if params.paper_exploration_enabled:
+        info["legacy_filter_reasons"] = list(reasons)
+        reasons = [reason for reason in reasons if enforce_verified_float
+                   and reason in {"float_unknown", "float_not_under_20m"}]
+        if not row.last.is_finite() or row.last <= 0:
+            reasons.append("invalid_candidate_price")
     return not reasons, reasons, info
 
 
@@ -180,9 +193,13 @@ class SmallCapCandlePatternsIexV1:
     def __init__(self, risk_config: Any, providers: ProviderSet | None = None, *, data_feed: str = "iex",
                  params: CandleIexV1Params | None = None, state: Mapping[str, Any] | None = None) -> None:
         self.params = params or CandleIexV1Params()
+        if getattr(risk_config, "paper_exploration_enabled", False):
+            self.params = replace(self.params, paper_exploration_enabled=True)
+        self.risk_config = risk_config
         self.providers = providers or ProviderSet()
         self.data_feed = data_feed
-        self.blockers = provider_blockers(self.providers, data_feed)
+        self.blockers = provider_blockers(self.providers, data_feed,
+                                         paper_exploration_enabled=self.params.paper_exploration_enabled)
         self.caps = candle_caps(self.params, risk_config)
         self.counters = DayCounters.from_state((state or {}).get("counters"))
         self.positions: dict[str, dict] = {}
@@ -192,13 +209,25 @@ class SmallCapCandlePatternsIexV1:
         self.catalysts: dict[str, bool] = {}
         self.scan_log: dict[str, dict] = {}
         self.clock: SessionClock | None = None
+        self._paper_equity = None
+        self._paper_buying_power = None
+        self._paper_cycle_reserved = ZERO
+
+    def set_paper_account(self, *, equity, buying_power) -> None:
+        """Use verified paper account funds for sizing; never substitute demo equity."""
+        equity, buying_power = d(equity), d(buying_power)
+        if not equity.is_finite() or not buying_power.is_finite() or equity <= 0 or buying_power < 0:
+            raise ValueError("invalid paper account budget")
+        self._paper_equity, self._paper_buying_power = equity, buying_power
+        self._paper_cycle_reserved = ZERO
 
     @property
     def can_trade(self) -> bool:
         return not self.blockers
 
     def start_session(self, day: date, close: time | None = None) -> None:
-        self.clock = SessionClock.for_day(day, close)
+        self.clock = SessionClock.for_day(day, close,
+                                         paper_exploration_enabled=self.params.paper_exploration_enabled)
         self.counters.roll(day)
         self.series, self.candidates, self.scan_log, self.catalysts = {}, {}, {}, {}
 
@@ -207,12 +236,22 @@ class SmallCapCandlePatternsIexV1:
             return {}
         p = self.providers
         self.candidates, self.catalysts, self.scan_log = {}, {}, {}
-        for row in p.gainers_scanner.scan(as_of):
+        rows = list(p.gainers_scanner.scan(as_of))
+        begin_float_scan = getattr(p.float_provider, "begin_scan", None)
+        if callable(begin_float_scan):
+            begin_float_scan((row.symbol for row in rows), as_of)
+        enforce_float = getattr(p.float_provider, "enforce_in_exploration", False) is True
+        for row in rows:
             catalyst = None
             if isinstance(p.catalyst_provider, CatalystProvider):
                 catalyst = p.catalyst_provider.latest_catalyst(row.symbol, as_of)
-            ok, reasons, info = candidate_gate(row, p.float_provider.float_shares(row.symbol, as_of),
-                                               catalyst, as_of, self.params)
+            float_shares = (p.float_provider.float_shares(row.symbol, as_of)
+                            if isinstance(p.float_provider, FloatProvider) else None)
+            ok, reasons, info = candidate_gate(row, float_shares,
+                                               catalyst, as_of, self.params,
+                                               enforce_verified_float=enforce_float)
+            if callable(begin_float_scan):
+                info["float_evidence"] = "reported_shares_outstanding_upper_bound"
             self.scan_log[row.symbol] = plain({"passed": ok, "reasons": reasons, **info})
             if ok:
                 self.candidates[row.symbol] = row
@@ -238,21 +277,27 @@ class SmallCapCandlePatternsIexV1:
         have = sum(1 for b in series.bars[-expected:] if b.start >= since)
         return Decimal(have) / Decimal(expected) >= self.params.min_bar_coverage
 
+    @staticmethod
+    def _candle_context(decision: Decision, timeframe: str, bar: DTBar) -> Decision:
+        return replace(decision, metrics={**decision.metrics, "timeframe": timeframe,
+                        "bar_start": bar.start.isoformat(), "bar_end": bar.end.isoformat(),
+                        "bar_received_at": bar.received_at.isoformat() if bar.received_at else None})
+
     def on_bar(self, bar: DTBar, timeframe: str = "1m") -> list[Decision]:
         if self.blockers:
-            return [self._reject("profile_blocked", blockers=self.blockers)]
+            return [self._candle_context(self._reject("profile_blocked", blockers=self.blockers), timeframe, bar)]
         if self.clock is None:
             raise RuntimeError("start_session first")
         if timeframe not in {"1m", "5m"}:
             raise ValueError("timeframe must be 1m or 5m")
         if not self.clock.in_regular_session(bar.start):
-            return [self._reject("outside_regular_session", symbol=bar.symbol)]
+            return [self._candle_context(self._reject("outside_regular_session", symbol=bar.symbol), timeframe, bar)]
         series = self._series(bar.symbol, timeframe)
         if not series.add(bar):
-            return [self._reject("duplicate_or_out_of_order_bar", symbol=bar.symbol)]
+            return [self._candle_context(self._reject("duplicate_or_out_of_order_bar", symbol=bar.symbol), timeframe, bar)]
         out = self._manage_bar(bar, series)
         if out:
-            return out
+            return [self._candle_context(decision, timeframe, bar) for decision in out]
         evaluations = [(timeframe, series, bar)]
         if timeframe == "1m" and "5m" in self.params.timeframes:
             for five in self._roll_five(bar.symbol, series):
@@ -261,10 +306,10 @@ class SmallCapCandlePatternsIexV1:
         for tf, s, b in evaluations:
             if tf not in self.params.timeframes:
                 continue
-            decisions.append(self._evaluate(tf, s, b))
+            decisions.append(self._candle_context(self._evaluate(tf, s, b), tf, b))
             if decisions[-1].accepted:
-                return [decisions[-1]]
-        return decisions or [self._reject("timeframe_not_enabled", symbol=bar.symbol)]
+                break
+        return decisions or [self._candle_context(self._reject("timeframe_not_enabled", symbol=bar.symbol), timeframe, bar)]
 
     def _roll_five(self, symbol: str, one: SessionSeries) -> list[DTBar]:
         """Build 5-minute bars from 1-minute bars as their buckets close.
@@ -298,6 +343,16 @@ class SmallCapCandlePatternsIexV1:
         if sym not in self.candidates:
             return self._reject("not_a_candidate", symbol=sym, timeframe=tf)
         now = bar.end
+        if self.params.paper_exploration_enabled:
+            if len(series.bars) < 2:
+                return self._reject("movement_history_missing", symbol=sym, timeframe=tf)
+            prior = series.bars[-2]
+            if bar.close <= prior.close:
+                return self._reject("momentum_not_rising", symbol=sym, timeframe=tf)
+            sig = cp.PatternSignal("paper_exploration_momentum", tf, len(series) - 1,
+                                   bar.close, min(prior.low, bar.low), (),
+                                   {"recent_return": bar.close / prior.close - 1})
+            return self.admit(sig, bar)
         lt = local(now).time()
         if lt < _t(self.params.entry_start) or (self.params.entry_end is not None
                 and lt > _t(self.params.entry_end)):
@@ -316,35 +371,44 @@ class SmallCapCandlePatternsIexV1:
     def admit(self, signal: cp.PatternSignal, bar: DTBar) -> Decision:
         p, c, sym = self.params, self.counters, bar.symbol
         now = bar.end
+        if p.paper_exploration_enabled and c.halted_reason == "three_consecutive_losses":
+            c.halted_reason = None
         if c.halted_reason:
             return self._reject(c.halted_reason, symbol=sym)
         if not bar_is_fresh(bar, p.max_bar_receipt_lag_seconds):
             return self._reject("stale_bar_blocks_entry", symbol=sym)
         if not self.clock.entries_allowed(now):
             return self._reject("after_entry_cutoff", symbol=sym)
-        if c.campaigns_total >= p.max_trades_per_day:
+        if not p.paper_exploration_enabled and c.campaigns_total >= p.max_trades_per_day:
             return self._reject("daily_trade_cap", symbol=sym)
-        if sym in self.positions or sym in self.pending or \
-                len(self.positions) + len(self.pending) >= self.caps.max_simultaneous:
+        if sym in self.positions or sym in self.pending or len(self.positions) + len(self.pending) >= self.caps.max_simultaneous:
             return self._reject("one_position_at_a_time", symbol=sym)
         trigger = signal.trigger
         stop = cents_down(signal.stop_low - p.tick)
         entry = cents_up(max(trigger, bar.close))
         risk_ps = trigger - stop
-        if risk_ps < p.min_stop_per_share:
+        if not entry.is_finite() or not stop.is_finite() or not 0 < stop < entry:
+            return self._reject("invalid_stop_or_entry", symbol=sym)
+        if not p.paper_exploration_enabled and risk_ps < p.min_stop_per_share:
             return self._reject("stop_too_tight_for_iex_noise", symbol=sym, risk_per_share=risk_ps)
         max_pct = p.max_stop_pct_5m if signal.timeframe == "5m" else p.max_stop_pct
-        if (entry - stop) / entry * 100 > max_pct:
+        if not p.paper_exploration_enabled and (entry - stop) / entry * 100 > max_pct:
             return self._reject("stop_wider_than_max_pct", symbol=sym, risk_per_share=entry - stop)
-        if entry - trigger > p.max_chase_r * risk_ps:
+        if not p.paper_exploration_enabled and entry - trigger > p.max_chase_r * risk_ps:
             return self._reject("entry_extended_past_trigger", symbol=sym)
-        if not (p.min_price <= entry <= p.max_price):
+        if not p.paper_exploration_enabled and not (p.min_price <= entry <= p.max_price):
             return self._reject("price_outside_2_20", symbol=sym)
         cost = cost_allowance(entry, self.caps.cost_floor)
         loss_left = self.caps.daily_loss + d(c.realized_pnl)
+        budget = self.caps.max_notional
+        if p.paper_exploration_enabled:
+            if self._paper_equity is None or self._paper_buying_power is None:
+                return self._reject("paper_account_budget_missing", symbol=sym)
+            available = max(ZERO, self._paper_buying_power - self._paper_cycle_reserved)
+            budget = min(budget, self._paper_equity * d(self.risk_config.paper_order_equity_fraction), available)
         qty = size_shares(price=entry, stop=stop, cost=cost, risk_left=min(self.caps.per_trade_risk, loss_left),
-                          portfolio_risk_left=self.caps.per_trade_risk, symbol_notional_left=self.caps.max_notional,
-                          gross_notional_left=self.caps.max_notional, max_shares=self.caps.max_shares)
+                          portfolio_risk_left=self.caps.per_trade_risk, symbol_notional_left=budget,
+                          gross_notional_left=budget, max_shares=self.caps.max_shares)
         if qty < 1:
             return self._reject("zero_quantity_under_limits", symbol=sym)
         r = entry - stop
@@ -363,6 +427,8 @@ class SmallCapCandlePatternsIexV1:
         })
         self.pending[sym] = {"stop": stop, "entry": entry, "qty": qty, "kind": signal.kind,
                              "expires_at": now + timedelta(seconds=p.limit_ttl_seconds)}
+        if p.paper_exploration_enabled:
+            self._paper_cycle_reserved += qty * entry
         return Decision(True, (signal.kind,), intent, plain({"caps": self.caps.public()}), profile=PROFILE_ID)
 
     def pending_actions(self, now: datetime) -> list[Decision]:
@@ -415,6 +481,8 @@ class SmallCapCandlePatternsIexV1:
         return []
 
     def manage(self, now: datetime, marks: Mapping[str, Any]) -> list[Decision]:
+        if self.params.paper_exploration_enabled and self.counters.halted_reason == "three_consecutive_losses":
+            self.counters.halted_reason = None
         out = self.pending_actions(now)
         unreal = sum(((d(marks.get(s, x["entry"])) - x["entry"]) * x["qty"] for s, x in self.positions.items()), ZERO)
         if d(self.counters.realized_pnl) + unreal <= -self.caps.daily_loss and not self.counters.halted_reason:
@@ -447,7 +515,7 @@ class SmallCapCandlePatternsIexV1:
             c.losses_by_symbol[symbol] = c.losses_by_symbol.get(symbol, 0) + 1
         else:
             c.consecutive_losses = 0
-        if c.consecutive_losses >= self.params.max_consecutive_losses:
+        if not self.params.paper_exploration_enabled and c.consecutive_losses >= self.params.max_consecutive_losses:
             c.halted_reason = "three_consecutive_losses"
         if d(c.realized_pnl) <= -self.caps.daily_loss:
             c.halted_reason = "daily_loss_limit"
@@ -455,6 +523,8 @@ class SmallCapCandlePatternsIexV1:
 
     def diagnostics(self) -> dict:
         return plain({"profile": PROFILE_ID, "config_id": self.params.config_id, "can_trade": self.can_trade,
+                      "paper_exploration_enabled": self.params.paper_exploration_enabled,
+                      "legacy_caps_enforced": True,
                       "blockers": list(self.blockers), "caps": self.caps.public(), "data_feed": self.data_feed,
                       "candidates": sorted(self.candidates), "scan": self.scan_log,
                       "counters": self.counters.to_state(), "open_positions": sorted(self.positions)})

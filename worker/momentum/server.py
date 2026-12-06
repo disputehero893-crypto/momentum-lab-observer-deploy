@@ -9,7 +9,7 @@ import uuid
 
 from .demo import run_demo, RUN_ID
 from .journal import Journal, canonical_json
-from .resume import config_report, control_report
+from .resume import config_report, control_report, crypto_exits_permitted
 
 
 class Application:
@@ -115,6 +115,7 @@ class Application:
             "execution_disabled": execution_disabled,
             "execution_locked": execution_locked,
             "paper_trading_enabled": bool(self.config.paper_enabled),
+            "large_cap_entries_enabled": self.config.large_cap_entries_enabled,
             "paper_execution_running": paper_running,
             "paper_execution_active": paper_execution_active,
             "execution_reason": execution_reason,
@@ -127,6 +128,9 @@ class Application:
             "quarantined_payloads": self.journal.quarantined_events if self.journal is not None else None,
             # Latch state and reviewed-configuration status only; no values or secrets.
             "kill_switch": control_report(self.journal),
+            "crypto_exits_only": crypto_exits_permitted(self.journal),
+            "crypto_reconciliation_status": paper_status.get("crypto_reconciliation_status")
+            if isinstance(paper_status, dict) else None,
             "paper_config_hash_status": config_report(self.config)["hash_status"],
             # Non-secret identity of the bound paper account (id + account number).
             "paper_account": self._paper_account(paper_status),
@@ -152,6 +156,8 @@ class Application:
                     "paper_execution_active": bool(status.get("paper_execution_active")),
                     "paper_execution_running": bool(status.get("paper_execution_active")),
                     "execution_reason": reason,
+                    "crypto_exits_only": crypto_exits_permitted(self.journal),
+                    "crypto_reconciliation_status": status.get("crypto_reconciliation_status"),
                     "orders_submitted": int(status.get("orders_submitted") or 0),
                     "live_execution_supported": False, "live_execution_locked": True,
                     "configuration": self.config.public(),

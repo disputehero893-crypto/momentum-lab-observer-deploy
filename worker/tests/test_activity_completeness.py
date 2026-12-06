@@ -106,11 +106,11 @@ class CryptoSegregationTests(unittest.TestCase):
         self.assertEqual(observation.segregation["pair"], "BTC/USD")
 
     def test_unreviewed_or_ambiguous_non_equity_rows_still_block(self):
-        cases = [(crypto_fill(1, symbol="DOGE/USD"), "unreviewed_non_equity_asset"),
+        cases = [(crypto_fill(1, symbol="DOGE/USDT"), "unreviewed_non_equity_asset"),
                  (crypto_fill(1, symbol="DEMO-A"), "unreviewed_non_equity_asset"),
-                 (fill(1, symbol="BTCUSD", asset_class="us_option"), "non_equity_asset_class_conflict"),
+                 (fill(1, symbol="BTC/USD", asset_class="us_option"), "non_equity_asset_class_conflict"),
                  (crypto_fill(1, side="sell_short"), "unsupported_fill_asset_or_side"),
-                 (cfee(1, symbol="DOGEUSD"), "unattributed_non_equity_fee"),
+                 (cfee(1, symbol="DOGEUSDT"), "unattributed_non_equity_fee"),
                  (fee(1, activity_type="CFEE"), "unattributed_non_equity_fee")]
         for row, blocker in cases:
             with self.subTest(blocker=blocker, symbol=row.get("symbol")):
@@ -174,9 +174,9 @@ class CertificationTests(unittest.TestCase):
             "certification_error": Provider([fill(1)], positions_error=OSError("down")),
             "certification_error:activities_response_not_array": Provider(
                 [fill(1)], [eq("DEMO-A", "2")], rescan_error=ActivityImportError("activities_response_not_array")),
-            "activity_import_has_blockers": Provider([fill(1), crypto_fill(2, symbol="DOGE/USD")], [eq("DEMO-A", "2")]),
+            "activity_import_has_blockers": Provider([fill(1), crypto_fill(2, symbol="DOGE/USDT")], [eq("DEMO-A", "2")]),
             "unreviewed_non_equity_position": Provider([fill(1)], [eq("DEMO-A", "2"),
-                                                       {"symbol": "DOGEUSD", "qty": "1", "asset_class": "crypto"}]),
+                                                       {"symbol": "DOGEUSDT", "qty": "1", "asset_class": "crypto"}]),
             "unsupported_broker_position": Provider([fill(1)], [eq("DEMO-A", "2"),
                                                     {"symbol": "DEMO240119C00010000", "qty": "1",
                                                      "asset_class": "us_option"}]),

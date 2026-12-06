@@ -7,19 +7,27 @@ its account after reconnect. Nothing in this module submits or cancels an order.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from decimal import Decimal, ROUND_FLOOR
+from hashlib import sha256
+import json
 from typing import Any, Mapping
 
-from .models import (Decision, InputError, NY, PROFILE, Quote, config_fingerprint, decimal_value,
+from .models import (Decision, InputError, NY, PROFILE, Quote, decimal_value,
                      integer_value, plain, positive_decimal, session_date, timestamp)
 from .presets import APPROVED_PAPER_PROFILES, PROFILE_LIQUID_IEX_V2
+
+MAX_PAPER_TRADE_RISK = Decimal("25")
+MAX_PAPER_DAILY_LOSS = Decimal("75")
+MAX_PAPER_ORDER_NOTIONAL = Decimal("1000")
 
 
 @dataclass(frozen=True)
 class RiskConfig:
     mode: str = "paper"
+    paper_exploration_enabled: bool = False
+    paper_order_equity_fraction: Decimal = Decimal("0.05")
     per_trade_risk: Decimal = Decimal("25")
     max_daily_loss: Decimal = Decimal("75")
     max_notional: Decimal = Decimal("1000")
@@ -42,26 +50,65 @@ class RiskConfig:
 
     @property
     def config_id(self) -> str:
-        return config_fingerprint(self)
+        settings = asdict(self)
+        if not self.paper_exploration_enabled:
+            # Existing reviewed paper configurations retain their fingerprints
+            # until exploration is explicitly enabled.
+            settings.pop("paper_exploration_enabled")
+            settings.pop("paper_order_equity_fraction")
+        else:
+            settings["paper_budget_policy"] = "absolute_hard_caps_v1"
+        return sha256(json.dumps(plain(settings), sort_keys=True,
+                                 separators=(",", ":")).encode()).hexdigest()
+
+    @property
+    def effective_trade_risk(self) -> Decimal:
+        return min(self.per_trade_risk, MAX_PAPER_TRADE_RISK)
+
+    @property
+    def effective_daily_loss(self) -> Decimal:
+        return min(self.max_daily_loss, MAX_PAPER_DAILY_LOSS)
+
+    @property
+    def effective_order_notional(self) -> Decimal:
+        return min(self.max_notional, MAX_PAPER_ORDER_NOTIONAL)
 
     def __post_init__(self) -> None:
         if self.mode != "paper":
             raise ValueError("Risk manager supports paper mode only")
+        if type(self.paper_exploration_enabled) is not bool:
+            raise ValueError("paper_exploration_enabled must be a boolean")
+        object.__setattr__(self, "paper_order_equity_fraction", positive_decimal(
+            self.paper_order_equity_fraction, "paper_order_equity_fraction"))
         for name in ("per_trade_risk", "max_daily_loss", "max_notional", "execution_allowance_per_share",
                      "max_volume_participation", "max_quote_age_seconds", "max_intent_age_seconds",
                      "max_account_age_seconds", "max_spread", "max_spread_bps", "min_reward_r"):
             object.__setattr__(self, name, positive_decimal(getattr(self, name), name))
         object.__setattr__(self, "max_shares", integer_value(self.max_shares, "max_shares", minimum=1))
-        if self.per_trade_risk > self.max_daily_loss:
+        if not self.paper_exploration_enabled and self.per_trade_risk > self.max_daily_loss:
             raise ValueError("Per-trade risk cannot exceed the daily loss limit")
         if self.max_volume_participation > 1:
             raise ValueError("Volume participation must be in (0, 1]")
-        if self.min_reward_r < 2:
+        if not self.paper_exploration_enabled and self.min_reward_r < 2:
             raise ValueError("experimental_v1 requires at least 2R planned reward")
 
 
 def _floor(value: Decimal) -> int:
     return int(value.to_integral_value(rounding=ROUND_FLOOR))
+
+
+def paper_allocation_notional(config: RiskConfig, *, account_equity, buying_power) -> Decimal:
+    """Size an experiment from verified paper capital, never synthetic history.
+
+    The target respects the order notional and buying-power caps. Entry sizing
+    also applies position, stop-risk and daily-loss checks.
+    """
+    if getattr(config, "mode", None) != "paper":
+        raise InputError("live_mode_forbidden")
+    equity = positive_decimal(account_equity, "account.equity")
+    available = decimal_value(buying_power, "account.buying_power", minimum=Decimal(0))
+    return min(equity * config.paper_order_equity_fraction, equity, available,
+               config.effective_order_notional)
 
 
 class RiskManager:
@@ -160,15 +207,15 @@ class RiskManager:
             position_qty = integer_value(account.get("position_qty"), "account.position_qty")
             open_order_qty = integer_value(account.get("open_order_qty"), "account.open_order_qty")
             account_time = timestamp(account.get("as_of"), "account.as_of")
-            if account_time > current or Decimal(str((current - account_time).total_seconds())) > cfg.max_account_age_seconds:
+            if not 0 <= Decimal(str((current - account_time).total_seconds())) <= cfg.max_account_age_seconds:
                 return Decision.reject("stale_or_future_account")
             net_pnl = realized + unrealized - fees
-            metrics = plain({"net_pnl": net_pnl, "daily_loss_limit": cfg.max_daily_loss,
+            metrics = plain({"net_pnl": net_pnl, "daily_loss_limit": cfg.effective_daily_loss,
                              "position_qty": position_qty, "open_order_qty": open_order_qty,
                              "flatten_required": False, "cancel_entries_required": False})
             old_session = self._last_session
             self._last_session, self._last_observed_at = day, current
-            if net_pnl <= -cfg.max_daily_loss:
+            if net_pnl <= -cfg.effective_daily_loss:
                 self._daily_locks[day] = "daily_loss_limit"
             if self._kill_latched or day in self._daily_locks:
                 metrics["flatten_required"] = position_qty > 0
@@ -209,28 +256,36 @@ class RiskManager:
             if intent.get("feed") != market_quote.feed:
                 return Decision.reject("mixed_feed", metrics=metrics)
             observed = timestamp(intent.get("observed_at"), "intent.observed_at")
-            if observed > current or Decimal(str((current - observed).total_seconds())) > cfg.max_intent_age_seconds:
+            if not 0 <= Decimal(str((current - observed).total_seconds())) <= cfg.max_intent_age_seconds:
                 return Decision.reject("stale_or_future_intent", metrics=metrics)
             entry = positive_decimal(intent.get("entry_limit"), "intent.entry_limit")
             stop = positive_decimal(intent.get("stop_price"), "intent.stop_price")
             target = positive_decimal(intent.get("target_price"), "intent.target_price")
             if stop >= entry or target <= entry:
                 return Decision.reject("invalid_stop_or_target", metrics=metrics)
-            if target - entry < cfg.min_reward_r * (entry - stop):
+            if not cfg.paper_exploration_enabled and target - entry < cfg.min_reward_r * (entry - stop):
                 return Decision.reject("insufficient_reward_room", metrics=metrics)
-            if market_quote.ask > entry:
+            if not cfg.paper_exploration_enabled and market_quote.ask > entry:
                 return Decision.reject("entry_limit_not_marketable", metrics=metrics)
-            if cfg.per_trade_risk > equity or cfg.max_daily_loss > equity:
+            if not cfg.paper_exploration_enabled and (cfg.effective_trade_risk > equity or cfg.effective_daily_loss > equity):
                 return Decision.reject("risk_budget_exceeds_equity", metrics=metrics)
-            liquidity_volume = integer_value(intent.get("liquidity_volume"), "intent.liquidity_volume", minimum=1)
             risk_per_share = entry - stop + cfg.execution_allowance_per_share
-            remaining_daily_risk = cfg.max_daily_loss + net_pnl
-            budget = min(cfg.per_trade_risk, remaining_daily_risk)
+            remaining_daily_risk = cfg.effective_daily_loss + net_pnl
+            budget = min(cfg.effective_trade_risk, remaining_daily_risk, equity)
             caps = {"risk": _floor(budget / risk_per_share),
                     "buying_power": _floor(buying_power / entry),
-                    "notional": _floor(min(cfg.max_notional, equity) / entry),
-                    "liquidity": _floor(Decimal(liquidity_volume) * cfg.max_volume_participation),
+                    "notional": _floor(min(cfg.effective_order_notional, equity) / entry),
                     "configured_shares": cfg.max_shares}
+            if cfg.paper_exploration_enabled:
+                allocation = paper_allocation_notional(cfg, account_equity=equity, buying_power=buying_power)
+                caps["exploration_allocation"] = _floor(allocation / entry)
+                metrics.update(plain({"paper_exploration_enabled": True,
+                    "allocation_notional": allocation, "paper_order_equity_fraction": cfg.paper_order_equity_fraction,
+                    "quote_age_seconds": (current - market_quote.timestamp).total_seconds(),
+                    "spread": spread, "daily_loss_limit_enforced": True}))
+            else:
+                liquidity_volume = integer_value(intent.get("liquidity_volume"), "intent.liquidity_volume", minimum=1)
+                caps["liquidity"] = _floor(Decimal(liquidity_volume) * cfg.max_volume_participation)
             quantity = min(caps.values())
             metrics.update(plain({"quantity_caps": caps, "risk_budget": budget,
                                   "remaining_daily_risk": remaining_daily_risk, "risk_per_share": risk_per_share}))

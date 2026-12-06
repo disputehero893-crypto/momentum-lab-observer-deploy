@@ -11,6 +11,7 @@ from urllib.request import Request, HTTPRedirectHandler, build_opener
 from .config import PAPER_API_HOST, DATA_API_HOST, SYMBOL
 from .journal import utc_now
 from .presets import APPROVED_PAPER_PROFILES
+from .risk import RiskConfig
 
 class PaperDisabled(RuntimeError):
     pass
@@ -148,11 +149,11 @@ class PaperClient:
         if data and method != "GET":
             raise BrokerError("Market-data adapter is read-only")
         if path.startswith("/v2/account/activities"):
-            # This integration intentionally has one unfiltered, read-only
-            # activities route. Do not accept caller-supplied paths, categories,
-            # dates, types or order filters that could hide account activity.
+            # The ledger always uses the unfiltered route. Recovery separately
+            # uses the fixed FILL route and checks pair membership locally.
             from .activities import activity_request_params
-            if path != "/v2/account/activities" or method != "GET" or data or payload is not None:
+            if (path not in {"/v2/account/activities", "/v2/account/activities/FILL"}
+                    or method != "GET" or data or payload is not None):
                 raise BrokerError("Only the fixed read-only account activities route is allowed")
             try:
                 allowed = {"after", "until", "direction", "page_size", "page_token"}
@@ -194,6 +195,9 @@ class PaperClient:
     def positions(self):
         return self._request("GET", "/v2/positions")
 
+    def crypto_assets(self):
+        return self._request("GET", "/v2/assets", params={"asset_class": "crypto", "status": "active"})
+
     def activity_page(self, *, after, until, page_token=None, page_size=100):
         """One bounded GET page; callers must use the importer for coverage.
 
@@ -207,19 +211,66 @@ class PaperClient:
         page = self._request("GET", "/v2/account/activities", params=params)
         return validate_activity_page(page, page_size=page_size)
 
+    def historical_crypto_fill_page(self, *, after, until, page_token=None):
+        """Read a fixed FILL page for recovery, independently of the ledger importer."""
+        from .activities import activity_request_params, validate_activity_page
+        params = activity_request_params(after=after, until=until, page_token=page_token)
+        return validate_activity_page(self._request("GET", "/v2/account/activities/FILL", params=params))
+
+    def historical_crypto_order_page(self, pair, *, after=None, until=None, after_order_id=None):
+        """Read all-status paper crypto orders, omitting the symbol filter for a control scan."""
+        if pair is not None and (not isinstance(pair, str) or not re.fullmatch(r"[A-Z0-9]{2,16}/USD", pair)):
+            raise ValueError("Validated USD crypto pair required")
+        params = {"status": "all", "asset_class": "crypto", "limit": 500, "direction": "asc"}
+        if pair is not None:
+            # The paper order-history filter matches the slash-form crypto pair.
+            params["symbols"] = pair
+        if after_order_id is not None:
+            if (after is not None or until is not None or not isinstance(after_order_id, str)
+                    or not re.fullmatch(r"[A-Za-z0-9-]{1,80}", after_order_id)):
+                raise ValueError("Invalid recovery order cursor")
+            params["after_order_id"] = after_order_id
+        else:
+            from .activities import activity_request_params
+            bounds = activity_request_params(after=after, until=until)
+            params.update(after=bounds["after"], until=bounds["until"])
+        rows = self._request("GET", "/v2/orders", params=params)
+        if not isinstance(rows, list) or len(rows) > 500 or not all(isinstance(row, dict) for row in rows):
+            raise BrokerError("Invalid historical paper orders response")
+        return rows
+
     def open_orders(self):
         orders = self._request("GET", "/v2/orders", params={"status": "open", "limit": 500, "direction": "asc"})
         if len(orders) >= 500:
             raise BrokerError("Open-order response at limit; complete reconciliation is required")
         return orders
 
-    def order_by_client_id(self, client_id):
+    def order_by_client_id(self, client_id, *, require_object=False):
         try:
-            return self._request("GET", "/v2/orders:by_client_order_id", params={"client_order_id": client_id})
+            order = self._request("GET", "/v2/orders:by_client_order_id", params={"client_order_id": client_id})
         except BrokerError as exc:
             if exc.status == 404:
                 return None
             raise
+        if require_object and not isinstance(order, dict):
+            raise BrokerError("Order lookup did not return a valid object")
+        return order
+
+    def activity_order_identity(self, order_id):
+        """Read immutable order identity for an ambiguous Alpaca activity symbol."""
+        if not isinstance(order_id, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", order_id):
+            return None
+        cache = getattr(self, "_activity_order_identities", None)
+        if cache is None:
+            self._activity_order_identities = cache = {}
+        if order_id not in cache:
+            order = self._request("GET", "/v2/orders/" + order_id)
+            if not isinstance(order, dict) or order.get("id") != order_id:
+                return None
+            if len(cache) >= 10000:
+                cache.pop(next(iter(cache)))
+            cache[order_id] = {key: order.get(key) for key in ("id", "asset_class", "symbol", "side")}
+        return cache[order_id].copy()
 
     def calendar(self, start, end):
         return self._request("GET", "/v2/calendar", params={"start": start, "end": end})
@@ -294,8 +345,34 @@ class PaperClient:
             raise PaperDisabled("Intention stale before order submission")
         if intent["side"] == "buy":
             risk_age = (now - parse_time(intent["risk_checked_at"])).total_seconds()
-            if not 0 <= risk_age <= 2 or intent.get("paper_only") is not True or intent.get("live_enabled") is not False:
+            if (not 0 <= risk_age <= 2
+                    or intent.get("paper_only") is not True or intent.get("live_enabled") is not False):
                 raise PaperDisabled("A fresh paper risk approval is required")
+
+    def _require_equity_buy_authority(self, journal):
+        from .day_trade_core import SessionClock, local
+
+        if journal.kill_switch().get("enabled") is not False:
+            raise PaperDisabled("New paper equity buys are durably halted")
+        now = self.clock()
+        if not SessionClock.for_day(local(now).date()).entries_allowed(now):
+            raise PaperDisabled("New paper equity buys are outside the stock session cutoff")
+
+    def _require_equity_buy_budget(self, qty, price, stop_price, risk, *, day_trade):
+        if qty * price > risk.effective_order_notional:
+            raise PaperDisabled("Paper equity notional cap exceeded")
+        try:
+            stop = Decimal(str(stop_price))
+            if not stop.is_finite() or not 0 < stop < price:
+                raise ValueError("invalid protective stop")
+        except (ArithmeticError, ValueError, TypeError):
+            raise PaperDisabled("A valid protective stop is required for an equity buy") from None
+        allowance = risk.execution_allowance_per_share
+        if day_trade:
+            from .day_trade_core import cost_allowance
+            allowance = cost_allowance(price, global_allowance=allowance)
+        if qty * (price - stop + allowance) > risk.effective_trade_risk:
+            raise PaperDisabled("Paper equity planned risk cap exceeded")
 
     def _require_empty_equity_slot(self, journal):
         """Screen account-wide paper equity exposure for both entry paths."""
@@ -363,7 +440,6 @@ class PaperClient:
         if blockers:
             raise PaperDisabled("Paper execution is blocked: " + ", ".join(blockers))
         from .strategy import load_strategy
-        from .risk import RiskConfig
         if intent.get("mode") != "paper" or intent.get("profile") not in APPROVED_PAPER_PROFILES:
             raise PaperDisabled("Unapproved intention environment or profile")
         if scope is None:
@@ -374,6 +450,8 @@ class PaperClient:
                 or self.config.day_trade_profile != scope.profile:
             raise PaperDisabled("Day-trade profile or configuration changed since the intention")
         if intent.get("side") == "buy":
+            if scope is None and not self.config.large_cap_entries_enabled:
+                raise PaperDisabled("Large-cap paper entries are disabled")
             risk = (RiskConfig.for_stock_strategy(strategy, self.config.risk_overrides) if scope is None
                     else RiskConfig(**self.config.risk_overrides))
             if intent.get("risk_config_id") != risk.config_id:
@@ -416,8 +494,8 @@ class PaperClient:
         guard()
         self._submission_freshness(intent, quote)
         if intent["side"] == "buy":
-            if qty * price > min(Decimal("1000"), risk.max_notional):
-                raise PaperDisabled("Paper equity notional cap exceeded")
+            self._require_equity_buy_authority(journal)
+            self._require_equity_buy_budget(qty, price, intent.get("stop_price"), risk, day_trade=scope is not None)
             self._require_empty_equity_slot(journal)
         journal.append(run_id, ev + "requested", {"client_order_id": client_id, "intent": intent, "request": payload},
                        key=key)
@@ -425,6 +503,8 @@ class PaperClient:
         try:
             guard()
             self._submission_freshness(intent, quote)
+            if intent["side"] == "buy":
+                self._require_equity_buy_authority(journal)
         except Exception:
             journal.append(run_id, ev + "not_sent", {"client_order_id": client_id, "reason": "execution_gate_changed"},
                            key="not-sent:" + client_id)
@@ -522,7 +602,8 @@ class PaperClient:
         client_id = str(order.get("client_order_id", ""))
         if not client_id.startswith("mlab_") or not re.fullmatch(r"[A-Za-z0-9-]{1,80}", order_id):
             raise PaperDisabled("Only this worker's known paper orders may be replaced")
-        if not journal.event_by_key("paper-request:" + client_id):
+        original = journal.event_by_key("paper-request:" + client_id)
+        if original is None:
             raise PaperDisabled("Cannot replace an order absent from the durable request journal")
         changes = {}
         if qty is not None:
@@ -550,6 +631,28 @@ class PaperClient:
                            {"order": fresh, "fill": fill_report(fresh)},
                            key=f"replace-resolved:{run_id}:{order_id}:{fresh.get('status')}")
             return fresh
+        if (not self.config.large_cap_entries_enabled and original.get("event_type") == "paper_order_requested"
+                and fresh.get("side") != "sell"):
+            raise PaperDisabled("Large-cap entry replacements are disabled")
+        side = fresh.get("side")
+        if side not in {"buy", "sell"}:
+            raise PaperDisabled("Invalid equity order side before replacement")
+        if side == "buy":
+            self._require_equity_buy_authority(journal)
+            try:
+                old_qty = Decimal(str(fresh["qty"]))
+                old_price = Decimal(str(fresh["limit_price"]))
+                new_qty = Decimal(changes.get("qty", old_qty))
+                new_price = Decimal(changes.get("limit_price", old_price))
+                if (not old_qty.is_finite() or not old_price.is_finite()
+                        or not 0 < new_qty <= old_qty or not 0 < new_price <= old_price):
+                    raise ValueError("risk-increasing replacement")
+            except (ArithmeticError, ValueError, TypeError, KeyError):
+                raise PaperDisabled("A paper equity buy replacement may only reduce existing risk") from None
+            original_intent = original["payload"].get("intent") or {}
+            self._require_equity_buy_budget(new_qty, new_price, original_intent.get("stop_price"),
+                                            RiskConfig(**self.config.risk_overrides),
+                                            day_trade=original["event_type"] == "day_trade_order_requested")
         previous = [e for e in journal.events(event_type="paper_replace_requested")
                     if e["payload"]["order_id"] == order_id]
         if len(previous) >= 3:
@@ -562,6 +665,8 @@ class PaperClient:
                        key=key, timestamp=self.clock().isoformat())
         try:
             check_guard()
+            if side == "buy":
+                self._require_equity_buy_authority(journal)
         except Exception:
             journal.append(run_id, "paper_replace_not_sent",
                            {"order_id": order_id, "client_order_id": client_id, "attempt": attempt,

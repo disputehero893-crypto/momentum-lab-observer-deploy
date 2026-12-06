@@ -15,7 +15,9 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 CRYPTO_URL = "https://data.alpaca.markets/v1beta3/crypto/us/latest/quotes"
+CRYPTO_SNAPSHOTS_URL = "https://data.alpaca.markets/v1beta3/crypto/us/snapshots"
 PAIR = re.compile(r"[A-Z0-9]{2,10}/[A-Z]{3}\Z")
+EXPLORATION_PAIR = re.compile(r"[A-Z0-9]{1,32}/USD\Z")
 PRICE = re.compile(r"\d{1,19}(?:\.\d{1,18})?\Z")
 RFC3339 = re.compile(r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})\Z")
 MAX_RESPONSE_BYTES = 262_144
@@ -23,8 +25,9 @@ MAX_RESPONSE_BYTES = 262_144
 
 class CryptoDataError(RuntimeError):
     """Always a fixed safe code; never broker response bodies or credentials."""
-    def __init__(self, code="market_data_unavailable"):
+    def __init__(self, code="market_data_unavailable", *, status=None):
         self.code = code
+        self.status = status if type(status) is int and 100 <= status <= 599 else None
         super().__init__(code)
 
 
@@ -33,9 +36,11 @@ class _NoRedirect(HTTPRedirectHandler):
         raise CryptoDataError()
 
 
-def _pairs(pairs):
-    if (not isinstance(pairs, (tuple, list)) or not 1 <= len(pairs) <= 10
-            or any(not isinstance(p, str) or not PAIR.fullmatch(p) for p in pairs)
+def _pairs(pairs, *, allow_unbounded=False):
+    pattern = EXPLORATION_PAIR if allow_unbounded else PAIR
+    if (not isinstance(pairs, (tuple, list))
+            or (not allow_unbounded and not 1 <= len(pairs) <= 10)
+            or any(not isinstance(p, str) or not pattern.fullmatch(p) for p in pairs)
             or len(set(pairs)) != len(pairs)):
         raise ValueError("Expected one to ten unique slash-formatted spot crypto pairs")
     return tuple(pairs)
@@ -87,13 +92,14 @@ def _row(pair, status, *, bid=None, ask=None, source_at=None, received_at=None, 
             "source_at": source_at, "received_at": received_at, "error_code": error_code}
 
 
-def build_crypto_watch(raw, pairs, *, received_at, collected_at, max_age_seconds=60):
+def build_crypto_watch(raw, pairs, *, received_at, collected_at, max_age_seconds=60,
+                       allow_unbounded=False):
     """Project raw provider quotes into the frozen, bounded frontend contract.
 
     An error in one pair does not manufacture prices for it or obscure other
     valid pairs. A malformed envelope produces error rows for every pair.
     """
-    pairs = _pairs(pairs)
+    pairs = _pairs(pairs, allow_unbounded=allow_unbounded)
     if type(max_age_seconds) not in (int, float) or not 0 < max_age_seconds <= 120:
         raise ValueError("Invalid maximum age")
     received, received_ns = _timestamp(received_at)
@@ -151,13 +157,14 @@ def _constant(_):
 
 
 
-def sanitize_crypto_watch(report, *, allowed_pairs, now, max_age_seconds=60):
+def sanitize_crypto_watch(report, *, allowed_pairs, now, max_age_seconds=60,
+                          allow_unbounded=False):
     """Revalidate a report at publication, never promoting stale observations.
 
     Output is an allowlisted projection only. Invalid reports are rejected,
     allowing the separately owned equity observation to continue unharmed.
     """
-    pairs = _pairs(allowed_pairs)
+    pairs = _pairs(allowed_pairs, allow_unbounded=allow_unbounded)
     if type(max_age_seconds) is not int or not 1 <= max_age_seconds <= 120:
         raise ValueError("Invalid configured crypto freshness")
     _, now_ns = _timestamp(now)
@@ -218,12 +225,12 @@ def sanitize_crypto_watch(report, *, allowed_pairs, now, max_age_seconds=60):
             "max_age_seconds": max_age_seconds, "requested_pairs": list(pairs), "rows": rows}
 
 
-def crypto_watch_summary(report):
+def crypto_watch_summary(report, *, allow_unbounded=False):
     """Bounded journal summary; does not repeatedly store provider price data."""
     if not isinstance(report, dict):
         return None
     rows = report.get("rows")
-    if not isinstance(rows, list) or len(rows) > 10:
+    if not isinstance(rows, list) or (not allow_unbounded and len(rows) > 10):
         return None
     return {"collected_at": report.get("collected_at"),
             "requested_pairs": report.get("requested_pairs"),
@@ -231,7 +238,7 @@ def crypto_watch_summary(report):
 
 
 class CryptoQuoteReader:
-    """The only network route is authenticated GET /v1beta3/crypto/us/latest/quotes."""
+    """Authenticated read-only US spot quotes and snapshots."""
     def __init__(self, config, *, transport=None):
         self.config = config
         self._transport = transport or self._http
@@ -241,26 +248,54 @@ class CryptoQuoteReader:
         request = Request(url, headers=headers, method=method)
         try:
             with self._opener.open(request, timeout=12) as response:
-                body = response.read(MAX_RESPONSE_BYTES + 1)
-                if len(body) > MAX_RESPONSE_BYTES:
+                limit = MAX_RESPONSE_BYTES * 8 if urlsplit(url).path.endswith("/snapshots") else MAX_RESPONSE_BYTES
+                body = response.read(limit + 1)
+                if len(body) > limit:
                     raise CryptoDataError()
                 data = json.loads(body, parse_float=Decimal,
                                   parse_constant=_constant, object_pairs_hook=_unique_json)
                 if not isinstance(data, dict):
                     raise CryptoDataError()
                 return data
-        except (HTTPError, URLError, OSError, ValueError, TypeError, UnicodeError, RecursionError):
+        except HTTPError as exc:
+            raise CryptoDataError(status=exc.code) from None
+        except (URLError, OSError, ValueError, TypeError, UnicodeError, RecursionError):
             raise CryptoDataError() from None
 
-    def latest_quotes(self, pairs):
-        pairs = _pairs(pairs)
+    def latest_quotes(self, pairs, *, catalog_batch=False):
+        catalog = catalog_batch or getattr(self.config, "crypto_uses_catalog", False)
+        pairs = _pairs(pairs, allow_unbounded=catalog)
+        if not 1 <= len(pairs) <= 50:
+            raise CryptoDataError("crypto_quote_batch_size_invalid")
+        return self._read(CRYPTO_URL, "/v1beta3/crypto/us/latest/quotes", pairs)
+
+    def snapshots(self, pairs):
+        """Bound each free US snapshot request, with no alternate venue or feed."""
+        from .crypto_discovery import CATALOG_LIMIT, is_usd_crypto_pair
+        if (not isinstance(pairs, (list, tuple)) or not 1 <= len(pairs) <= CATALOG_LIMIT
+                or not all(map(is_usd_crypto_pair, pairs))
+                or len(set(pairs)) != len(pairs)):
+            raise CryptoDataError("crypto_snapshot_pairs_invalid")
+        snapshots = {}
+        for start in range(0, len(pairs), 50):
+            batch = pairs[start:start + 50]
+            data = self._read(CRYPTO_SNAPSHOTS_URL, "/v1beta3/crypto/us/snapshots", batch)
+            rows = data.get("snapshots") if isinstance(data, dict) else None
+            if not isinstance(rows, dict):
+                raise CryptoDataError("crypto_snapshot_response_invalid")
+            snapshots.update((pair, rows[pair]) for pair in batch if pair in rows)
+        return snapshots
+
+    def _read(self, endpoint, path, pairs):
         if (self.config.mode != "paper" or not self.config.api_key
                 or not self.config.api_secret):
             raise CryptoDataError()
-        url = CRYPTO_URL + "?" + urlencode({"symbols": ",".join(pairs)})
+        url = endpoint + "?" + urlencode({"symbols": ",".join(pairs)})
         parts = urlsplit(url)
-        if (parts.scheme != "https" or parts.netloc != "data.alpaca.markets"
-                or parts.path != "/v1beta3/crypto/us/latest/quotes"):
+        if (path not in {"/v1beta3/crypto/us/latest/quotes", "/v1beta3/crypto/us/snapshots"}
+                or endpoint != "https://data.alpaca.markets" + path
+                or parts.scheme != "https" or parts.netloc != "data.alpaca.markets"
+                or parts.path != path or parts.fragment):
             raise CryptoDataError()
         headers = {"APCA-API-KEY-ID": self.config.api_key,
                    "APCA-API-SECRET-KEY": self.config.api_secret,
@@ -269,6 +304,8 @@ class CryptoQuoteReader:
             return self._transport("GET", url, headers, None)
         except CryptoDataError:
             raise
+        except HTTPError as exc:
+            raise CryptoDataError(status=exc.code) from None
         except Exception:
             raise CryptoDataError() from None
 

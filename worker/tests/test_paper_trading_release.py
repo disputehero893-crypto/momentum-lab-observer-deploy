@@ -123,7 +123,7 @@ class PaperReleaseTests(unittest.TestCase):
                 self.assertEqual(sum(call["method"] == "POST" for call in venue.calls), 1)
                 order = next(iter(venue.orders.values()))
                 venue.omit_fill = True
-                venue.client.replace(order, journal, "paper-replace", limit_price="9.50")
+                venue.client.replace(order, journal, "paper-replace", limit_price="9.80")
                 requested = journal.events(event_type="paper_replace_requested")
                 acknowledged = journal.events(event_type="paper_replace_acknowledged")
                 self.assertEqual(len(requested), 1)

@@ -227,12 +227,12 @@ class DayTradeSessionTests(unittest.TestCase):
         self.assertEqual(self.broker.posts, [])
 
     def test_account_wide_exposure_blocks_the_entry(self):
-        # A large-cap position already uses most of the $1,000 exposure cap.
+        # An existing large-cap position fills the single equity slot.
         self.broker.positions = [{"symbol": "DEMO-A", "side": "long", "qty": "90", "avg_entry_price": "10",
                                   "asset_class": "us_equity"}]
         out = self.session().cycle(execute=True, session_ledger=LEDGER)
         self.assertEqual(self.broker.posts, [])
-        self.assertEqual(out["actions"][0]["paper_intent_reason"], "exposure_limit")
+        self.assertEqual(out["actions"][0]["paper_intent_reason"], "position_limit")
 
     def test_daily_loss_kill_switch_and_unarmed_place_nothing(self):
         out = self.session().cycle(execute=True, session_ledger={**LEDGER, "realized_pnl": "-74", "fees": "1"})
@@ -406,8 +406,9 @@ class DayTradeSessionTests(unittest.TestCase):
         quote = {"timestamp": self.broker.now.isoformat(), "received_at": self.broker.now.isoformat()}
         ok, reason = large._screen_equity_entry(
             {"symbol": "DEMO-A", "side": "buy", "qty": 1, "entry_limit": "10", "setup_id": "s"},
-            {"quote": quote}, {"positions": [], "opening": []}, {"realized_pnl": "0"})
-        self.assertEqual((ok, reason), (False, "exposure_limit"))
+            {"quote": quote}, {"positions": [], "opening": []},
+            {"realized_pnl": "0", "unrealized_pnl": "0", "fees": "0"})
+        self.assertEqual((ok, reason), (False, "position_limit"))
 
 
 class WiringTests(unittest.TestCase):
