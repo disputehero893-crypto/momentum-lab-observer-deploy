@@ -82,6 +82,11 @@ class CryptoPaperLoop:
         return getattr(self.config, "paper_exploration_enabled", False) is True
 
     @property
+    def practice(self):
+        """Paper-only continuous practice (Config.paper_practice). Never true in live."""
+        return getattr(self.config, "paper_practice", False) is True
+
+    @property
     def ranked(self):
         return getattr(self.config, "crypto_ranked", False)
 
@@ -298,13 +303,14 @@ class CryptoPaperLoop:
         buying = decision["action"] == "buy"
         held = self.positions.get(pair)
         risk_cfg = self._risk_cfg()
-        if not 0 <= (self._now() - quote["source_at"]).total_seconds() <= float(risk_cfg.max_quote_age_seconds):
+        age = (self._now() - quote["source_at"]).total_seconds()
+        if age < 0 or (not self.practice and age > float(risk_cfg.max_quote_age_seconds)):
             raise CryptoPaperError("stale_quote")
         previous_qty = None
         if buying:
-            if self.realized_pnl_unknown:
+            if self.realized_pnl_unknown and not self.practice:
                 raise CryptoPaperError("crypto_realized_pnl_unknown")
-            if pair in self.inventory_restrictions:
+            if pair in self.inventory_restrictions and not self.practice:
                 raise CryptoPaperError("crypto_inventory_review_required")
             if pair not in self.entry_pairs():
                 raise CryptoPaperError("crypto_pair_not_entry_eligible")
@@ -369,7 +375,7 @@ class CryptoPaperLoop:
         price = Decimal(str(order["limit_price"]))
         asset = None
         if self.catalog_entries:
-            if self._last_entry_quote.get(quote["pair"]) == quote["source_at"].isoformat():
+            if not self.practice and self._last_entry_quote.get(quote["pair"]) == quote["source_at"].isoformat():
                 raise CryptoPaperError("crypto_quote_already_used")
             asset = self.universe.asset_rules(quote["pair"]) if self.universe is not None else None
             if asset is None:
@@ -380,6 +386,19 @@ class CryptoPaperLoop:
                 and quote_spread_bps(quote["bid"], max(quote["ask"], price)) > min(spread_cap, risk_cfg.max_spread_bps)):
             raise CryptoPaperError("spread_too_wide")
         stop = round_qty_down(net_stop_bid(price))
+        if self.practice:
+            # Practice sizing only: target notional, bounded by reported buying power.
+            target = Decimal(str(self.config.paper_practice_trade_notional))
+            try:
+                target = min(target, Decimal(str(self._account_state()["buying_power"])))
+            except CryptoPaperError:
+                pass
+            qty = min(qty, target / price) if price > 0 else Decimal(0)
+            qty = asset.floor_qty(qty) if asset is not None else round_qty_down(qty)
+            if qty <= 0 or stop <= 0 or (asset is not None and not asset.valid_buy(qty, price)):
+                raise CryptoPaperError("below_min_order_size")
+            return {**order, "qty": _money(qty), "limit_price": _money(price), "stop_price": _money(stop),
+                    "time_in_force": "ioc" if self.ranked else order["time_in_force"]}
         cost = planned_unit_loss(price, min(stop, quote["bid"]))
         notional = min(risk_cfg.max_notional, Decimal("1000"))
         risk = min(risk_cfg.per_trade_risk, Decimal("25"),
@@ -551,7 +570,7 @@ class CryptoPaperLoop:
                    for pair, held in self.positions.items())
 
     def _exit_retry(self, quote, held, risk_cfg):
-        if held and held.get("exit_due") and quote["age_ms"] <= risk_cfg.max_quote_age_seconds * 1000:
+        if held and held.get("exit_due") and (self.practice or quote["age_ms"] <= risk_cfg.max_quote_age_seconds * 1000):
             return {"action": "sell", "reason": held["exit_due"], "rule": RULE_NAME, "order": {
                 "symbol": quote["pair"], "side": "sell", "type": "market", "time_in_force": "ioc",
                 "qty": _money(held["qty"]), "price": _money(quote["bid"]), "protective": True,
@@ -559,7 +578,7 @@ class CryptoPaperLoop:
         return None
 
     def _protect(self, quote, held, risk_cfg, now, *, exits_only=False):
-        if (quote["age_ms"] > risk_cfg.max_quote_age_seconds * 1000
+        if not self.practice and (quote["age_ms"] > risk_cfg.max_quote_age_seconds * 1000
                 or self.inventory_restrictions.get(quote["pair"], (None,))[0] in SELL_REVIEW_STATUSES):
             return None
         if not exits_only or held.get("exit_due") in PROTECTIVE_REASONS:
@@ -604,7 +623,7 @@ class CryptoPaperLoop:
 
         now = self._now()
         pending = self._reconcile_pending(now)
-        if pending and (not self.catalog_entries or self.pending):
+        if pending and not self.practice and (not self.catalog_entries or self.pending):
             return {"enabled": True, "orders_submitted": 0, "skipped": None,
                     "decisions": [pending], "host": PAPER_HOST, "live_execution_supported": False}
         risk_cfg = self._risk_cfg()
@@ -617,7 +636,9 @@ class CryptoPaperLoop:
         # Exits first. Exploration proceeds across resolved orders without a count cap.
         quotes = []
         for row in rows:
-            quote = quote_from_row(row, now=now)
+            # Practice prices from the latest quote fetched this cycle even when
+            # the venue's quote is old; the row itself is always freshly read.
+            quote = quote_from_row(row, now=now, paper_exploration_enabled=self.practice)
             if quote is None or not self._valid_pair(quote["pair"]):
                 decisions.append({"pair": (row or {}).get("pair") if isinstance(row, dict) else None,
                                   "action": "hold", "reason": "quote_unusable"})
@@ -635,11 +656,11 @@ class CryptoPaperLoop:
         acted = False
         exited = set()
         for quote in quotes:
-            if acted and (not self.catalog_entries or self.pending):
+            if acted and not self.practice and (not self.catalog_entries or self.pending):
                 break
             if quote["pair"] not in self.positions:
                 continue
-            if self._retry_wait(quote["pair"], now):
+            if not self.practice and self._retry_wait(quote["pair"], now):
                 continue
             held = self.positions[quote["pair"]]
             decision = self._protect(quote, held, risk_cfg, now, exits_only=exits_only)
@@ -662,22 +683,25 @@ class CryptoPaperLoop:
 
         if self.realized_pnl_unknown:
             decisions.append({"action": "hold", "reason": "crypto_realized_pnl_unknown"})
-        if (not exits_only and not self.realized_pnl_unknown and (not acted or self.catalog_entries)
-                and not self.pending and not self._exit_waiting()):
+        practice = self.practice
+        if not exits_only and (practice or (not self.realized_pnl_unknown and (not acted or self.catalog_entries)
+                                            and not self.pending and not self._exit_waiting())):
             for quote in quotes:
                 pair = quote["pair"]
-                if (pair in exited or pair not in self.entry_pairs() or self._retry_wait(pair, now)
-                        or (pair in self.positions and not self.catalog_entries)):
+                if pair not in self.entry_pairs():
                     continue
-                if pair in self.inventory_restrictions:
+                if not practice and (pair in exited or self._retry_wait(pair, now)
+                                     or (pair in self.positions and not self.catalog_entries)):
+                    continue
+                if pair in self.inventory_restrictions and not practice:
                     decisions.append({"pair": pair, "action": "hold", "reason": "crypto_inventory_review_required"})
                     continue
-                if self.catalog_entries and (not quote["advanced"] or
+                if not practice and self.catalog_entries and (not quote["advanced"] or
                                              self._last_entry_quote.get(pair) == quote["source_at"].isoformat()):
                     decisions.append({"pair": pair, "action": "hold", "reason": "crypto_quote_already_used"})
                     continue
                 account_args = {}
-                if self.exploration:
+                if self.exploration or practice:
                     try:
                         account = self._account_state()
                         account_args = {"account_equity": account["equity"],
@@ -692,6 +716,7 @@ class CryptoPaperLoop:
                     open_positions=self._position_count(same_pair=pair), realized_pnl=self._risk_pnl(),
                     min_rise=min_rise_from_config(self.config),
                     ranked=self.ranked,
+                    practice_notional=self.config.paper_practice_trade_notional if practice else None,
                     **account_args,
                 )
                 if decision["action"] != "buy":
@@ -704,12 +729,12 @@ class CryptoPaperLoop:
                     decisions.append({**self._error_decision(quote["pair"], "buy", exc),
                                       "signal_reason": decision["reason"],
                                       "rule": decision.get("rule"), **self._context(quote)})
-                    if not self.catalog_entries or self.pending:
+                    if not practice and (not self.catalog_entries or self.pending):
                         break
                     continue
                 decisions.append({**self._context(quote), **row})
                 orders += 1
-                if not self.catalog_entries or self.pending:
+                if not practice and (not self.catalog_entries or self.pending):
                     break
 
         return {

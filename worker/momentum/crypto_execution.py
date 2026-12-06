@@ -523,8 +523,17 @@ class CryptoPaperClient:
         except (AttributeError, TypeError, ValueError):
             raise CryptoPaperError("stale_quote") from None
 
+    def _practice(self):
+        return getattr(self.config, "paper_practice", False) is True
+
     def _enforce(self, payload, price, qty, stop_price, risk_state, limits, risk_manager, journal):
         self._pre_kill(risk_state, risk_manager, journal)
+        if self._practice():
+            # Paper continuous practice: operator kill switch (above) and the
+            # broker's own buying-power rule only. No automatic risk gates.
+            if payload["side"] == "buy" and qty * price > self.account()["buying_power"]:
+                raise CryptoPaperError("paper_risk_rejected:buying_power")
+            return
         risk_cfg = self._risk_config()
         catalog = getattr(self.config, "crypto_uses_catalog", False)
         if catalog:
@@ -576,7 +585,8 @@ class CryptoPaperClient:
             self._pre_kill(risk_state, risk_manager, journal, protective=permitted_exit)
         else:
             self._enforce(payload, price, qty, stop_price, risk_state, limits, risk_manager, journal)
-        if restriction is not None and (payload["side"] == "buy" or restriction[0] in SELL_REVIEW_STATUSES):
+        if restriction is not None and not self._practice() and (
+                payload["side"] == "buy" or restriction[0] in SELL_REVIEW_STATUSES):
             raise CryptoPaperError("crypto_inventory_review_required")
         if payload["side"] == "sell":
             halted_at_sell = _journal_halted(journal)
@@ -604,7 +614,8 @@ class CryptoPaperClient:
                 qty = Decimal(payload["qty"])
                 if qty > self._exit_only_position_cap(journal, payload["symbol"], qty):
                     raise CryptoPaperError("crypto_exit_journal_position_unverified")
-            self._check_current_quote(context)
+            if not self._practice():
+                self._check_current_quote(context)
         except CryptoPaperError as exc:
             if journal is not None:
                 journal.append(run_id, "crypto_paper_order_not_sent", {
