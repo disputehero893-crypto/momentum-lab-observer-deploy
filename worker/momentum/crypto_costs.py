@@ -1,5 +1,5 @@
 """Reviewed spot-crypto cost assumptions shared by paper risk and recovery."""
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 
 TAKER_FEE_RATE = Decimal("0.0025")
 ADOPTION_FEE_TOLERANCE = Decimal("0.003")
@@ -51,6 +51,32 @@ def position_cost(position):
 
 def net_sale_proceeds(qty, bid):
     return qty * bid * (1 - TAKER_FEE_RATE)
+
+
+# Alpaca crypto price increment for BTC/USD and ETH/USD (checked Dec 7, 2026).
+CRYPTO_PRICE_STEP = Decimal("0.000000001")
+
+
+def exit_net_pnl(qty, exit_price, basis):
+    """Net USD P&L of selling `qty` at `exit_price` against USD cost `basis`.
+
+    This is the settlement formula in crypto_paper_loop._settle for a sell
+    (proceeds = net_sale_proceeds(filled, fill_price); pnl = proceeds - allocated
+    basis). The buy-side taker fee is carried in `basis` (gross USD paid) while
+    `qty` is the net coin balance after the coin-denominated buy fee, so both
+    0.25% sides are counted once each."""
+    return net_sale_proceeds(Decimal(str(qty)), Decimal(str(exit_price))) - Decimal(str(basis))
+
+
+def break_even_exit_price(qty, basis, price_step=CRYPTO_PRICE_STEP):
+    """Lowest sell price at which exit_net_pnl(qty, price, basis) >= 0, rounded up."""
+    qty = Decimal(str(qty))
+    basis = Decimal(str(basis))
+    if qty <= 0 or basis <= 0:
+        return None
+    raw = basis / (qty * (1 - TAKER_FEE_RATE))
+    step = Decimal(str(price_step))
+    return (raw / step).to_integral_value(rounding=ROUND_UP) * step
 
 
 def planned_unit_loss(price, stop):

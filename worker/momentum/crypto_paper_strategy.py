@@ -12,7 +12,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 
 from .crypto_costs import (HARD_EXIT_SECONDS, NET_STOP_LOSS, NET_TAKE_PROFIT, QTY_STEP,
-                           TIMED_EXIT_NET_FLOOR, TIMED_EXIT_SECONDS, net_sale_proceeds,
+                           TIMED_EXIT_NET_FLOOR, TIMED_EXIT_SECONDS, break_even_exit_price,
+                           exit_net_pnl, net_sale_proceeds,
                            net_stop_bid, planned_unit_loss, position_cost, position_stop_bid,
                            price_stop_bid, price_target_bid)
 from .models import InputError
@@ -114,7 +115,9 @@ def protection_decision(quote, held, *, now, time_and_profit=False, stop_pct=Non
         return None
     bid, qty = quote["bid"], held["qty"]
     basis = position_cost(held)
-    net_return = net_sale_proceeds(qty, bid) / basis - 1
+    # Same fee math as the recorded sell pnl (crypto_paper_loop._settle).
+    projected_net_pnl = exit_net_pnl(qty, bid, basis)
+    net_return = projected_net_pnl / basis
     opened_at = held.get("opened_at")
     age = None
     if opened_at:
@@ -139,8 +142,19 @@ def protection_decision(quote, held, *, now, time_and_profit=False, stop_pct=Non
             return {**info, "reason": "take_profit_net"}
         if age is not None and age >= (max_hold_seconds or HARD_EXIT_SECONDS):
             return {**info, "reason": "maximum_hold_exit"}
-        if age is not None and age >= TIMED_EXIT_SECONDS and net_return >= TIMED_EXIT_NET_FLOOR:
-            return {**info, "reason": "time_exit_net_nonnegative"}
+        if age is not None and age >= TIMED_EXIT_SECONDS and projected_net_pnl >= TIMED_EXIT_NET_FLOOR:
+            floor = break_even_exit_price(qty, basis)
+            if floor is None or floor > bid:
+                return None
+            # Limit IOC at the fee-inclusive break-even price: a market IOC sell
+            # can fill below the decision bid (Dec 7 BTC: bid 47,800.18, fill
+            # 47,780.111, recorded -$0.16). The limit keeps any fill at or above
+            # the price where the recorded pnl is zero.
+            order = {"symbol": quote["pair"], "side": "sell", "type": "limit", "time_in_force": "ioc",
+                     "qty": format(qty, "f"), "limit_price": format(floor, "f"), "protective": True}
+            return {**info, "order": order, "reason": "time_exit_net_nonnegative",
+                    "projected_net_pnl": format(projected_net_pnl, "f"),
+                    "break_even_exit_price": format(floor, "f")}
     return None
 
 
