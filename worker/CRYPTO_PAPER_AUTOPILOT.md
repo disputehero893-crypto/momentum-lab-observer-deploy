@@ -94,3 +94,25 @@ Names only. This pull request does not set them.
 - `PAPER_REVIEWED_CONFIG_HASH`
 
 `MOMENTUM_MODE`, `ALPACA_API_KEY`, and `ALPACA_SECRET_KEY` stay the paper values already used for quotes. The order path reads those same key names and still refuses the live trading host.
+
+## Entry and exit policy keys (paper only)
+
+All keys are optional env settings read by `Config.from_env`. Defaults keep the
+legacy rules. Once any key is active, all eight are part of `review_hash()`
+(`crypto_paper_orders.entry_exit_policy`), so `PAPER_REVIEWED_CONFIG_HASH` must
+be recomputed. Stacking defaults to off: a held position or a pending/unsettled
+buy for a symbol blocks another buy (`crypto_position_open`).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `CRYPTO_STACKED_ENTRIES_ENABLED` | `false` | `true` allows scale-in on a held or pending symbol |
+| `CRYPTO_MIN_ENTRY_SPACING_MINUTES` | `0` (off) | minutes between filled entries on one symbol (`crypto_entry_spacing`) |
+| `CRYPTO_MAX_SYMBOL_NOTIONAL_USD` | `0` (off), max 1000 | cap on open cost basis + pending buys + new order per symbol (`crypto_symbol_notional_cap`) |
+| `CRYPTO_STOP_COOLDOWN_MINUTES` | `0` (off) | no new buy on a symbol this long after a `stop_hit` (`crypto_stop_cooldown`) |
+| `CRYPTO_STOP_PCT` | `0` (legacy net stop, about 0.5% of price) | price stop as a fraction of entry (`0.02` = 2%) |
+| `CRYPTO_TARGET_PCT` | `0` (legacy net +1% take-profit) | price target as a fraction of entry (`0.04` = 4%), exits as `take_profit` |
+| `CRYPTO_RISK_PER_TRADE_USD` | `0` (off), max 25 | sizes each entry so a stop-out loses about this much net of fees |
+| `CRYPTO_MAX_HOLD_MINUTES` | `0` (ranked 900 s hard exit), max 1440 | maximum hold exit |
+
+Entries stay taker (limit IOC at the ask) and exits stay market IOC. The
+break-even timed exit (`time_exit_net_nonnegative`, 300 s) is unchanged.

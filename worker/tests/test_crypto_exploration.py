@@ -212,8 +212,8 @@ class DiscoveryTests(unittest.TestCase):
 
 
 class LoopTests(unittest.TestCase):
-    def loop(self, directory, pairs, broker=None):
-        cfg = ready(directory, paper_exploration_enabled=True)
+    def loop(self, directory, pairs, broker=None, **changes):
+        cfg = ready(directory, paper_exploration_enabled=True, **changes)
         broker = broker or Broker()
         loop = CryptoPaperLoop(cfg, journal=Journal(cfg.db_path), clock=lambda: NOW,
                                transport=broker, universe=Universe(pairs))
@@ -234,7 +234,7 @@ class LoopTests(unittest.TestCase):
     def test_same_source_quote_is_not_rebought_and_additions_average_cost(self):
         pairs = ("DOGE/USD",)
         with tempfile.TemporaryDirectory() as directory:
-            loop, broker = self.loop(directory, pairs)
+            loop, broker = self.loop(directory, pairs, crypto_stacked_entries_enabled=True)
             loop.cycle(report(pairs, "10", tick=0))
             first = loop.cycle(report(pairs, "10.01", tick=1))
             qty1, entry1 = loop.positions[pairs[0]]["qty"], loop.positions[pairs[0]]["entry"]
