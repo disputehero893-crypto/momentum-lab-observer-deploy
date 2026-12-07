@@ -350,6 +350,22 @@ def record_cycle(worker, result):
                 event_key="signal:" + logger.run_key + ":" + cycle_id + ":" + str(symbol) + ":" + str(index),
                 occurred_at=result.get("completed_at"),
             )
+            fallback = decision.get("quote_fallback_observation")
+            if isinstance(fallback, dict) and fallback.get("observe_only") is True:
+                logger.log_signal_evaluated(
+                    symbol=symbol,
+                    accepted=False,
+                    reasons=tuple(fallback.get("reasons") or ()),
+                    metrics={"quote_fallback": True, "observe_only": True, "order_path": "none",
+                             "fallback_mode": fallback.get("mode"), "trigger": fallback.get("trigger"),
+                             "would_accept": fallback.get("would_accept") is True,
+                             "proxy_source": fallback.get("proxy_source"),
+                             "last_trade_price": fallback.get("last_trade_price"),
+                             "spread_proxy": fallback.get("spread_proxy"),
+                             "real_quote_reasons": list(strategy.get("reasons") or ())},
+                    event_key="quote-fallback:" + logger.run_key + ":" + cycle_id + ":" + str(symbol) + ":" + str(index),
+                    occurred_at=result.get("completed_at"),
+                )
         for action in session.get("actions") or []:
             if action.get("kind") in {"paper_entry_intent", "paper_exit_intent"} and action.get("submitted"):
                 intent = action.get("intent") or {}

@@ -20,6 +20,7 @@ from .models import NY, plain
 from .presets import PROFILE_LIQUID_IEX_V2
 from .risk import RiskConfig, RiskManager
 from .strategy import evaluate_setup, evaluate_exit, load_strategy
+from . import stock_quote_fallback
 from .ai_advisor import AIAdvisor, PRIORITY
 from .ai_cotrade import build_ai_intent
 
@@ -546,6 +547,13 @@ class PaperSession:
                                              force_reason=force_exit) if position else None
                 decisions.append({"symbol": symbol, "strategy": setup.to_dict(), "risk": checked.to_dict(),
                                   "exit": exit_decision.to_dict() if exit_decision else None})
+                # Observe-only IEX quote fallback (STOCK_QUOTE_FALLBACK_MODE=observe).
+                # Logged for research; never read by risk, sizing or submission.
+                fallback = stock_quote_fallback.observe(
+                    self.config, snapshot, self.strategy,
+                    max_trade_age_seconds=getattr(self.config, "stock_max_trade_age_seconds", None))
+                if fallback is not None:
+                    decisions[-1]["quote_fallback_observation"] = fallback
                 if ai is not None:
                     decisions[-1]["ai_signal"] = self._ai_safe(lambda: signal.to_dict()) if signal is not None else None
                 opening_for_symbol = ([order for order in evidence["opening"] if order["symbol"] == symbol]

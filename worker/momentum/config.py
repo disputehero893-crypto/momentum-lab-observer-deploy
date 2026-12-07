@@ -170,6 +170,11 @@ class Config:
     # StrategyConfig.max_quote_age_seconds (today's behavior). Quotes stay on
     # their own 2 s limit.
     stock_max_trade_age_seconds: float | None = None
+    # OBSERVE-ONLY stock IEX quote fallback: "off" (default) or "observe".
+    # observe re-evaluates setups on a synthetic quote built from the IEX last
+    # trade plus a 1-minute-bar spread proxy and logs the tagged result. It
+    # never feeds risk or order submission. Paper only.
+    stock_quote_fallback_mode: str = "off"
     # Operational pause for the reviewed stock watchlist lane, excluding the
     # separately scoped day-trade scanner and crypto.
     large_cap_entries_enabled: bool = True
@@ -346,6 +351,10 @@ class Config:
                 type(self.stock_max_trade_age_seconds) not in (int, float)
                 or not 0 < self.stock_max_trade_age_seconds <= 60):
             raise ConfigError("STOCK_MAX_TRADE_AGE_SECONDS must be greater than 0 and at most 60")
+        if self.stock_quote_fallback_mode not in {"off", "observe"}:
+            raise ConfigError("STOCK_QUOTE_FALLBACK_MODE must be off or observe")
+        if self.stock_quote_fallback_mode != "off" and self.mode != "paper":
+            raise ConfigError("STOCK_QUOTE_FALLBACK_MODE requires MOMENTUM_MODE=paper")
         if not 0 < self.quote_max_age_seconds <= 5:
             raise ConfigError("QUOTE_MAX_AGE_SECONDS must be greater than 0 and at most 5")
         if not 1 <= self.order_ttl_seconds <= 300:
@@ -439,6 +448,7 @@ class Config:
                 crypto_max_hold_minutes=_minutes(env.get("CRYPTO_MAX_HOLD_MINUTES"), "CRYPTO_MAX_HOLD_MINUTES",
                                                  CRYPTO_MAX_HOLD_MAX_MINUTES),
                 stock_max_trade_age_seconds=_optional_float(env.get("STOCK_MAX_TRADE_AGE_SECONDS")),
+                stock_quote_fallback_mode=(env.get("STOCK_QUOTE_FALLBACK_MODE") or "off").strip().lower(),
                 large_cap_entries_enabled=(True if env.get("LARGE_CAP_ENTRIES_ENABLED") in (None, "") else
                                            flag(env.get("LARGE_CAP_ENTRIES_ENABLED"), "LARGE_CAP_ENTRIES_ENABLED")),
                 oanda_practice_api_token=env.get("OANDA_PRACTICE_API_TOKEN", ""),
@@ -645,6 +655,10 @@ class Config:
         if self.paper_practice_mode != "off":
             settings["paper_practice_mode"] = self.paper_practice_mode
             settings["paper_practice_trade_notional"] = format(self.paper_practice_trade_notional.normalize(), "f")
+        # Absent at default so existing reviewed hashes are unchanged.
+        if self.stock_quote_fallback_mode != "off":
+            settings["stock_quote_fallback"] = {"mode": self.stock_quote_fallback_mode,
+                                                "policy": "observe_only_last_trade_1m_bar_spread_proxy_v1"}
         # The watchlist-entry pause only restricts the approved configuration.
         # Clearing it restores that same reviewed stock scope and risk policy.
         return sha256(json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -667,6 +681,7 @@ class Config:
             "crypto_momentum_min_rise_pct": self.crypto_momentum_min_rise_pct,
             "crypto_entry_exit_policy": self.crypto_entry_exit_policy(),
             "stock_max_trade_age_seconds": self.stock_max_trade_age_seconds,
+            "stock_quote_fallback_mode": self.stock_quote_fallback_mode,
             "large_cap_entries_enabled": self.large_cap_entries_enabled,
             "forex_watchlist": list(self.forex_watchlist),
             "oanda_practice_configured": bool(self.oanda_practice_api_token and self.oanda_practice_account_id),

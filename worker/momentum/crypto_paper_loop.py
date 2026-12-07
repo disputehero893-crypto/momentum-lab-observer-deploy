@@ -21,8 +21,8 @@ from hashlib import sha256
 import time
 
 from .crypto_execution import CryptoPaperClient, CryptoPaperError, PAPER_HOST
-from .crypto_costs import (ADOPTION_FEE_TOLERANCE, NET_STOP_LOSS, TAKER_FEE_RATE, crypto_entry_spread_limit,
-                           net_sale_proceeds, net_stop_bid, planned_unit_loss, position_cost, price_stop_bid,
+from .crypto_costs import (ADOPTION_FEE_TOLERANCE, NET_STOP_LOSS, TAKER_FEE_RATE, break_even_exit_price,
+                           crypto_entry_spread_limit, exit_net_pnl, net_sale_proceeds, net_stop_bid, planned_unit_loss, position_cost, price_stop_bid,
                            quote_spread_bps, round_qty_down)
 from .crypto_inventory import SELL_REVIEW_STATUSES, recovered_inventory
 from .crypto_pnl import fill_pnl_attribution, realized_risk_pnl, replay_crypto_pnl
@@ -571,7 +571,7 @@ class CryptoPaperLoop:
             basis = prior_basis - allocated_basis
             proceeds = net_sale_proceeds(filled, price)
             sell_fee_usd = filled * price - proceeds
-            pnl = proceeds - allocated_basis
+            pnl = exit_net_pnl(filled, price, allocated_basis)
             exit_due = reason if qty and filled > 0 else None
         retry_after = self._now() + _RETRY_DELAY if filled == 0 else None
         fill = None
@@ -648,10 +648,18 @@ class CryptoPaperLoop:
 
     def _exit_retry(self, quote, held, risk_cfg):
         if held and held.get("exit_due") and (self.practice or quote["age_ms"] <= risk_cfg.max_quote_age_seconds * 1000):
-            return {"action": "sell", "reason": held["exit_due"], "rule": RULE_NAME, "order": {
+            order = {
                 "symbol": quote["pair"], "side": "sell", "type": "market", "time_in_force": "ioc",
                 "qty": _money(held["qty"]), "price": _money(quote["bid"]), "protective": True,
-            }}
+            }
+            if held["exit_due"] == "time_exit_net_nonnegative":
+                # Remainder of a break-even exit keeps the fee-inclusive floor.
+                floor = break_even_exit_price(held["qty"], position_cost(held))
+                if floor is None or floor > quote["bid"]:
+                    return None
+                order = {"symbol": quote["pair"], "side": "sell", "type": "limit", "time_in_force": "ioc",
+                         "qty": _money(held["qty"]), "limit_price": _money(floor), "protective": True}
+            return {"action": "sell", "reason": held["exit_due"], "rule": RULE_NAME, "order": order}
         return None
 
     def _protect(self, quote, held, risk_cfg, now, *, exits_only=False):
