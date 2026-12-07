@@ -13,7 +13,8 @@ from decimal import Decimal, ROUND_DOWN
 
 from .crypto_costs import (HARD_EXIT_SECONDS, NET_STOP_LOSS, NET_TAKE_PROFIT, QTY_STEP,
                            TIMED_EXIT_NET_FLOOR, TIMED_EXIT_SECONDS, net_sale_proceeds,
-                           net_stop_bid, planned_unit_loss, position_cost, position_stop_bid)
+                           net_stop_bid, planned_unit_loss, position_cost, position_stop_bid,
+                           price_stop_bid, price_target_bid)
 from .models import InputError
 from .risk import paper_allocation_notional
 
@@ -94,8 +95,21 @@ def min_rise_from_config(config) -> Decimal:
     return Decimal(str(pct)) / Decimal("100")
 
 
-def protection_decision(quote, held, *, now, time_and_profit=False):
-    """Mark a long at executable bid, with coin fees in its USD basis."""
+def exit_policy_from_config(config):
+    """Reviewed crypto exit settings: stop/target fractions and max hold seconds. 0 = legacy."""
+    minutes = int(getattr(config, "crypto_max_hold_minutes", 0) or 0)
+    return {"stop_pct": Decimal(str(getattr(config, "crypto_stop_pct", 0) or 0)),
+            "target_pct": Decimal(str(getattr(config, "crypto_target_pct", 0) or 0)),
+            "max_hold_seconds": minutes * 60}
+
+
+def protection_decision(quote, held, *, now, time_and_profit=False, stop_pct=None, target_pct=None,
+                        max_hold_seconds=None):
+    """Mark a long at executable bid, with coin fees in its USD basis.
+
+    `stop_pct`/`target_pct` (fractions of the entry price) and `max_hold_seconds`
+    come from reviewed config; falsy keeps the legacy net stop, net take-profit
+    and 900 s hard exit. A configured max hold also applies outside ranked mode."""
     if not held:
         return None
     bid, qty = quote["bid"], held["qty"]
@@ -114,12 +128,16 @@ def protection_decision(quote, held, *, now, time_and_profit=False):
         "order": {"symbol": quote["pair"], "side": "sell", "type": "market", "time_in_force": "ioc",
                   "qty": format(qty, "f"), "price": format(bid, "f"), "protective": True},
     }
-    if bid <= position_stop_bid(held):
+    if bid <= position_stop_bid(held, stop_pct):
         return {**info, "reason": "stop_hit"}
+    if target_pct and bid >= price_target_bid(held["entry"], target_pct):
+        return {**info, "reason": "take_profit"}
+    if max_hold_seconds and not time_and_profit and age is not None and age >= max_hold_seconds:
+        return {**info, "reason": "maximum_hold_exit"}
     if time_and_profit:
-        if net_return >= NET_TAKE_PROFIT:
+        if not target_pct and net_return >= NET_TAKE_PROFIT:
             return {**info, "reason": "take_profit_net"}
-        if age is not None and age >= HARD_EXIT_SECONDS:
+        if age is not None and age >= (max_hold_seconds or HARD_EXIT_SECONDS):
             return {**info, "reason": "maximum_hold_exit"}
         if age is not None and age >= TIMED_EXIT_SECONDS and net_return >= TIMED_EXIT_NET_FLOOR:
             return {**info, "reason": "time_exit_net_nonnegative"}
@@ -128,7 +146,7 @@ def protection_decision(quote, held, *, now, time_and_profit=False):
 
 def decide_crypto(quote, history, position, *, risk_cfg, exposure, open_positions, realized_pnl,
                   min_rise=None, account_equity=None, buying_power=None, ranked=False,
-                  practice_notional=None):
+                  practice_notional=None, exit_policy=None):
     """`practice_notional` (paper continuous practice only) removes the automatic
     entry holds (quote age, daily loss, position count, open pair, risk and
     notional caps) and sizes the buy to that USD target, bounded only by the
@@ -157,7 +175,8 @@ def decide_crypto(quote, history, position, *, risk_cfg, exposure, open_position
         return {"rule": RULE_NAME, "pair": pair, "action": "hold", "reason": "stale_quote", "order": None}
     if held is not None:
         now = quote["source_at"] + timedelta(milliseconds=quote["age_ms"])
-        protection = protection_decision(quote, held, now=now, time_and_profit=ranked)
+        protection = protection_decision(quote, held, now=now, time_and_profit=ranked,
+                                          **(exit_policy or {}))
         if protection is not None:
             return protection
         if not exploration and not practice:

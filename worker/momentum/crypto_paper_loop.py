@@ -22,12 +22,12 @@ import time
 
 from .crypto_execution import CryptoPaperClient, CryptoPaperError, PAPER_HOST
 from .crypto_costs import (ADOPTION_FEE_TOLERANCE, NET_STOP_LOSS, TAKER_FEE_RATE, crypto_entry_spread_limit,
-                           net_sale_proceeds, net_stop_bid, planned_unit_loss, position_cost, quote_spread_bps,
-                           round_qty_down)
+                           net_sale_proceeds, net_stop_bid, planned_unit_loss, position_cost, price_stop_bid,
+                           quote_spread_bps, round_qty_down)
 from .crypto_inventory import SELL_REVIEW_STATUSES, recovered_inventory
 from .crypto_pnl import fill_pnl_attribution, realized_risk_pnl, replay_crypto_pnl
-from .crypto_paper_strategy import (PROTECTIVE_REASONS, RULE_NAME, decide_crypto, min_rise_from_config,
-                                    protection_decision, quote_from_row)
+from .crypto_paper_strategy import (PROTECTIVE_REASONS, RULE_NAME, decide_crypto, exit_policy_from_config,
+                                    min_rise_from_config, protection_decision, quote_from_row)
 from .paper_risk import CRYPTO_PAPER_FEED, CRYPTO_PAPER_PAIRS, RiskState, limits_for_risk
 from .risk import RiskConfig
 
@@ -66,6 +66,9 @@ class CryptoPaperLoop:
         self.pending = {}
         self.retry_after = {}
         self._last_entry_quote = {}
+        # Filled-entry and stop-exit times per pair, rebuilt from the journal.
+        self._last_entry_at = {}
+        self._stop_cooldown_until = {}
         self._account_cache = None
         self._account_as_of = None
         self.realized = Decimal("0")
@@ -149,6 +152,7 @@ class CryptoPaperLoop:
             qty, entry, basis = row.qty, row.entry, row.basis
             if row.retry_after is not None:
                 self.retry_after[pair] = row.retry_after
+            self._note_fill_times(pair, fill, row.timestamp)
             if qty > 0 and entry > 0:
                 previous = self.positions.get(pair, {})
                 self.positions[pair] = {"qty": qty, "entry": entry, "cost_basis_usd": basis}
@@ -185,6 +189,60 @@ class CryptoPaperLoop:
             self.pending[client_id] = {
                 **(payload.get("context") or {}), **order, "rejected": rejected is not None,
             }
+
+    def _note_fill_times(self, pair, fill, stamp):
+        """Track the last filled entry and the stop-exit cooldown end for a pair."""
+        if not isinstance(fill, dict) or not fill:
+            return
+        try:
+            moment = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                return
+            moment = moment.astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            return
+        if fill.get("side") == "buy":
+            if pair not in self._last_entry_at or moment > self._last_entry_at[pair]:
+                self._last_entry_at[pair] = moment
+        elif fill.get("side") == "sell" and fill.get("reason") == "stop_hit":
+            minutes = int(getattr(self.config, "crypto_stop_cooldown_minutes", 0) or 0)
+            if minutes:
+                until = moment + timedelta(minutes=minutes)
+                if until > self._stop_cooldown_until.get(pair, until - timedelta(seconds=1)):
+                    self._stop_cooldown_until[pair] = until
+
+    def _symbol_notional(self, pair):
+        """Open cost basis plus resting/unsettled buy orders for one pair."""
+        held = self.positions.get(pair)
+        total = position_cost(held) if held and not held.get("dust") else Decimal(0)
+        for row in self.pending.values():
+            if row.get("symbol") == pair and row.get("side") == "buy" and not row.get("rejected"):
+                try:
+                    total += Decimal(str(row["qty"])) * Decimal(str(row["limit_price"]))
+                except (ArithmeticError, KeyError, TypeError, ValueError):
+                    pass
+        return total
+
+    def _entry_block(self, pair, now):
+        """Reviewed entry rules (paper only). Returns a skip reason, or None.
+
+        Stacking off: a held position or a pending/unsettled buy for the pair
+        blocks a new buy, which closes the race with the position_open guard."""
+        config = self.config
+        if not getattr(config, "crypto_stacked_entries_enabled", False):
+            held = self.positions.get(pair)
+            if (held is not None and not held.get("dust")) or any(
+                    row.get("symbol") == pair and row.get("side") == "buy" and not row.get("rejected")
+                    for row in self.pending.values()):
+                return "crypto_position_open"
+        until = self._stop_cooldown_until.get(pair)
+        if until is not None and now < until:
+            return "crypto_stop_cooldown"
+        spacing = int(getattr(config, "crypto_min_entry_spacing_minutes", 0) or 0)
+        last = self._last_entry_at.get(pair)
+        if spacing and last is not None and now < last + timedelta(minutes=spacing):
+            return "crypto_entry_spacing"
+        return None
 
     def _now(self):
         moment = self.clock()
@@ -314,6 +372,9 @@ class CryptoPaperLoop:
                 raise CryptoPaperError("crypto_inventory_review_required")
             if pair not in self.entry_pairs():
                 raise CryptoPaperError("crypto_pair_not_entry_eligible")
+            blocked = self._entry_block(pair, self._now())
+            if blocked:
+                raise CryptoPaperError(blocked)
             order = self._entry_order(order, quote, risk_cfg)
             if held:
                 before = self.client.position(pair)
@@ -385,7 +446,18 @@ class CryptoPaperLoop:
         if (spread_cap is not None
                 and quote_spread_bps(quote["bid"], max(quote["ask"], price)) > min(spread_cap, risk_cfg.max_spread_bps)):
             raise CryptoPaperError("spread_too_wide")
-        stop = round_qty_down(net_stop_bid(price))
+        stop_pct = Decimal(str(getattr(self.config, "crypto_stop_pct", 0) or 0))
+        stop = round_qty_down(price_stop_bid(price, stop_pct) if stop_pct else net_stop_bid(price))
+        risk_budget = Decimal(str(getattr(self.config, "crypto_risk_per_trade_usd", 0) or 0))
+        symbol_cap = Decimal(str(getattr(self.config, "crypto_max_symbol_notional_usd", 0) or 0))
+        if risk_budget > 0 and stop > 0:
+            unit_loss = planned_unit_loss(price, min(stop, quote["bid"]))
+            if unit_loss > 0:
+                qty = min(qty, risk_budget / unit_loss)
+        if symbol_cap > 0:
+            qty = min(qty, (symbol_cap - self._symbol_notional(quote["pair"])) / price) if price > 0 else Decimal(0)
+            if qty <= 0:
+                raise CryptoPaperError("crypto_symbol_notional_cap")
         if self.practice:
             # Practice sizing only: target notional, bounded by reported buying power.
             target = Decimal(str(self.config.paper_practice_trade_notional))
@@ -487,7 +559,10 @@ class CryptoPaperLoop:
                             opened_at = min(datetime.fromisoformat(opened_at.replace("Z", "+00:00")), parsed).isoformat()
                     except (TypeError, ValueError):
                         pass
-                stop_price = _money(round_qty_down(basis * (1 - NET_STOP_LOSS) / (qty * (1 - TAKER_FEE_RATE))))
+                stop_pct = Decimal(str(getattr(self.config, "crypto_stop_pct", 0) or 0))
+                stop_price = _money(round_qty_down(
+                    price_stop_bid(entry, stop_pct) if stop_pct
+                    else basis * (1 - NET_STOP_LOSS) / (qty * (1 - TAKER_FEE_RATE))))
         else:
             if held is None or filled > held["qty"]:
                 return {**row, "reason": "crypto_order_position_mismatch"}
@@ -522,6 +597,8 @@ class CryptoPaperLoop:
                               opened_at=opened_at, stop_price=stop_price,
                               anchor=client_id, exit_due=exit_due, retry_after=retry_after, fill=fill)
         self.realized += pnl
+        if fill is not None:
+            self._note_fill_times(pair, fill, observed_at)
         if fill is not None and side == "sell":
             self._attribute_fill(fill, observed_at)
         if qty:
@@ -585,7 +662,8 @@ class CryptoPaperLoop:
             retry = self._exit_retry(quote, held, risk_cfg)
             if retry is not None:
                 return retry
-        return protection_decision(quote, held, now=now, time_and_profit=self.ranked)
+        return protection_decision(quote, held, now=now, time_and_profit=self.ranked,
+                                   **exit_policy_from_config(self.config))
 
     @staticmethod
     def _error_decision(pair, side, exc):
@@ -695,6 +773,10 @@ class CryptoPaperLoop:
                     continue
                 if pair in self.inventory_restrictions and not practice:
                     decisions.append({"pair": pair, "action": "hold", "reason": "crypto_inventory_review_required"})
+                    continue
+                blocked = self._entry_block(pair, now)
+                if blocked:
+                    decisions.append({"pair": pair, "action": "hold", "reason": blocked})
                     continue
                 if not practice and self.catalog_entries and (not quote["advanced"] or
                                              self._last_entry_quote.get(pair) == quote["source_at"].isoformat()):

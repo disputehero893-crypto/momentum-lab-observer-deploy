@@ -61,7 +61,23 @@ def net_stop_bid(fill_price):
     return fill_price * (1 - NET_STOP_LOSS) / (1 - TAKER_FEE_RATE) ** 2
 
 
-def position_stop_bid(position):
+def price_stop_bid(entry_price, stop_pct):
+    """Bid at or below which a long is stopped: a price stop as a fraction of entry."""
+    return Decimal(str(entry_price)) * (1 - Decimal(str(stop_pct)))
+
+
+def price_target_bid(entry_price, target_pct):
+    return Decimal(str(entry_price)) * (1 + Decimal(str(target_pct)))
+
+
+def position_stop_bid(position, stop_pct=None):
+    """Legacy net stop, or a configured price stop from the entry price."""
+    if stop_pct:
+        return price_stop_bid(position["entry"], stop_pct)
+    return _legacy_position_stop_bid(position)
+
+
+def _legacy_position_stop_bid(position):
     qty = Decimal(str(position["qty"]))
     return max(Decimal(str(position.get("stop_price") or 0)),
                position_cost(position) * (1 - NET_STOP_LOSS) / (qty * (1 - TAKER_FEE_RATE)))

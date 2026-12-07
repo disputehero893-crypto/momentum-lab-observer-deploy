@@ -66,6 +66,34 @@ def _practice_notional(raw):
         raise ConfigError("PAPER_PRACTICE_TRADE_NOTIONAL_USD must be greater than 0 and at most 100000") from None
 
 
+CRYPTO_MAX_HOLD_MAX_MINUTES = 1440
+CRYPTO_MINUTES_MAX = 1440
+
+
+def _minutes(raw, name, maximum):
+    """Blank stays 0 (off). Digits only, so '15.0' cannot boot as 15."""
+    if raw is None or str(raw).strip() == "":
+        return 0
+    text = str(raw).strip()
+    if not re.fullmatch(r"\d+", text):
+        raise ConfigError(f"{name} must be an integer from 0 to {maximum}")
+    value = int(text)
+    if value > maximum:
+        raise ConfigError(f"{name} must be an integer from 0 to {maximum}")
+    return value
+
+
+def _decimal_or_zero(raw, name):
+    """Blank stays 0 (off). Range is enforced in Config.__post_init__."""
+    if raw is None or str(raw).strip() == "":
+        return Decimal("0")
+    try:
+        value = Decimal(str(raw).strip())
+    except (ArithmeticError, ValueError):
+        raise ConfigError(f"{name} must be a number") from None
+    return value
+
+
 def flag(value, name):
     if value is None or value == "":
         return False
@@ -119,6 +147,25 @@ class Config:
     # crypto_spot_momentum_v1 minimum rise across 4 quotes, as a percent
     # (0.5 means 0.50%). Crypto-only; default keeps today's 0.50% bar.
     crypto_momentum_min_rise_pct: float = 0.5
+    # PAPER-ONLY crypto entry and exit policy. Every value below defaults to
+    # "off / legacy" except stacking, which is off (one buy per symbol) so a
+    # pending or just-filled buy counts as an open position.
+    crypto_stacked_entries_enabled: bool = False
+    # Minimum minutes between filled entries on the same symbol. 0 = no spacing.
+    crypto_min_entry_spacing_minutes: int = 0
+    # Per-symbol notional cap in USD (open cost basis plus pending buys plus the
+    # new order). 0 = no per-symbol cap.
+    crypto_max_symbol_notional_usd: Decimal = Decimal("0")
+    # Minutes a symbol cannot be bought after a stop_hit exit. 0 = no cooldown.
+    crypto_stop_cooldown_minutes: int = 0
+    # Price stop and target as fractions of the entry price (0.02 = 2%). 0 keeps
+    # the legacy net stop (about 0.5% of price) and net take-profit.
+    crypto_stop_pct: Decimal = Decimal("0")
+    crypto_target_pct: Decimal = Decimal("0")
+    # Risk-based sizing: net USD lost if the stop is hit, fees included. 0 = off.
+    crypto_risk_per_trade_usd: Decimal = Decimal("0")
+    # Maximum hold in minutes (cap 1440). 0 keeps the ranked 900-second hard exit.
+    crypto_max_hold_minutes: int = 0
     # Last-trade age for the large-cap stock strategy only. None = inherit
     # StrategyConfig.max_quote_age_seconds (today's behavior). Quotes stay on
     # their own 2 s limit.
@@ -275,6 +322,26 @@ class Config:
         if (type(self.crypto_momentum_min_rise_pct) not in (int, float)
                 or not 0 < self.crypto_momentum_min_rise_pct <= 2):
             raise ConfigError("CRYPTO_MOMENTUM_MIN_RISE_PCT must be greater than 0 and at most 2")
+        if type(self.crypto_stacked_entries_enabled) is not bool:
+            raise ConfigError("CRYPTO_STACKED_ENTRIES_ENABLED must be true or false")
+        for name, value, maximum in (
+                ("CRYPTO_MIN_ENTRY_SPACING_MINUTES", self.crypto_min_entry_spacing_minutes, CRYPTO_MINUTES_MAX),
+                ("CRYPTO_STOP_COOLDOWN_MINUTES", self.crypto_stop_cooldown_minutes, CRYPTO_MINUTES_MAX),
+                ("CRYPTO_MAX_HOLD_MINUTES", self.crypto_max_hold_minutes, CRYPTO_MAX_HOLD_MAX_MINUTES)):
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise ConfigError(f"{name} must be an integer from 0 to {maximum}")
+        for name, value, maximum in (
+                ("CRYPTO_MAX_SYMBOL_NOTIONAL_USD", self.crypto_max_symbol_notional_usd, Decimal("1000")),
+                ("CRYPTO_STOP_PCT", self.crypto_stop_pct, Decimal("0.1")),
+                ("CRYPTO_TARGET_PCT", self.crypto_target_pct, Decimal("0.25")),
+                ("CRYPTO_RISK_PER_TRADE_USD", self.crypto_risk_per_trade_usd, Decimal("25"))):
+            if (not isinstance(value, Decimal) or not value.is_finite()
+                    or not 0 <= value <= maximum):
+                raise ConfigError(f"{name} must be 0 (off) or greater than 0 and at most {maximum}")
+        if self.crypto_stop_pct and self.crypto_stop_pct < Decimal("0.003"):
+            raise ConfigError("CRYPTO_STOP_PCT must be 0 (off) or at least 0.003")
+        if self.crypto_target_pct and self.crypto_target_pct <= Decimal("0.006"):
+            raise ConfigError("CRYPTO_TARGET_PCT must be 0 (off) or greater than the 0.5% round-trip fee")
         if self.stock_max_trade_age_seconds is not None and (
                 type(self.stock_max_trade_age_seconds) not in (int, float)
                 or not 0 < self.stock_max_trade_age_seconds <= 60):
@@ -358,6 +425,19 @@ class Config:
                 paper_practice_mode=(env.get("PAPER_PRACTICE_MODE") or "off").strip().lower(),
                 paper_practice_trade_notional=_practice_notional(env.get("PAPER_PRACTICE_TRADE_NOTIONAL_USD")),
                 crypto_momentum_min_rise_pct=float(env.get("CRYPTO_MOMENTUM_MIN_RISE_PCT", "0.5")),
+                crypto_stacked_entries_enabled=flag(env.get("CRYPTO_STACKED_ENTRIES_ENABLED"), "CRYPTO_STACKED_ENTRIES_ENABLED"),
+                crypto_min_entry_spacing_minutes=_minutes(env.get("CRYPTO_MIN_ENTRY_SPACING_MINUTES"),
+                                                          "CRYPTO_MIN_ENTRY_SPACING_MINUTES", CRYPTO_MINUTES_MAX),
+                crypto_max_symbol_notional_usd=_decimal_or_zero(env.get("CRYPTO_MAX_SYMBOL_NOTIONAL_USD"),
+                                                                "CRYPTO_MAX_SYMBOL_NOTIONAL_USD"),
+                crypto_stop_cooldown_minutes=_minutes(env.get("CRYPTO_STOP_COOLDOWN_MINUTES"),
+                                                      "CRYPTO_STOP_COOLDOWN_MINUTES", CRYPTO_MINUTES_MAX),
+                crypto_stop_pct=_decimal_or_zero(env.get("CRYPTO_STOP_PCT"), "CRYPTO_STOP_PCT"),
+                crypto_target_pct=_decimal_or_zero(env.get("CRYPTO_TARGET_PCT"), "CRYPTO_TARGET_PCT"),
+                crypto_risk_per_trade_usd=_decimal_or_zero(env.get("CRYPTO_RISK_PER_TRADE_USD"),
+                                                           "CRYPTO_RISK_PER_TRADE_USD"),
+                crypto_max_hold_minutes=_minutes(env.get("CRYPTO_MAX_HOLD_MINUTES"), "CRYPTO_MAX_HOLD_MINUTES",
+                                                 CRYPTO_MAX_HOLD_MAX_MINUTES),
                 stock_max_trade_age_seconds=_optional_float(env.get("STOCK_MAX_TRADE_AGE_SECONDS")),
                 large_cap_entries_enabled=(True if env.get("LARGE_CAP_ENTRIES_ENABLED") in (None, "") else
                                            flag(env.get("LARGE_CAP_ENTRIES_ENABLED"), "LARGE_CAP_ENTRIES_ENABLED")),
@@ -458,6 +538,26 @@ class Config:
             reasons.append("exact_paper_configuration_not_reviewed")
         return reasons
 
+    def crypto_entry_exit_policy(self):
+        """Reviewed crypto entry/exit keys, or None when all are at legacy defaults."""
+        def text(value):
+            return format(value.normalize(), "f") if value else "0"
+        policy = {
+            "CRYPTO_STACKED_ENTRIES_ENABLED": bool(self.crypto_stacked_entries_enabled),
+            "CRYPTO_MIN_ENTRY_SPACING_MINUTES": self.crypto_min_entry_spacing_minutes,
+            "CRYPTO_MAX_SYMBOL_NOTIONAL_USD": text(self.crypto_max_symbol_notional_usd),
+            "CRYPTO_STOP_COOLDOWN_MINUTES": self.crypto_stop_cooldown_minutes,
+            "CRYPTO_STOP_PCT": text(self.crypto_stop_pct),
+            "CRYPTO_TARGET_PCT": text(self.crypto_target_pct),
+            "CRYPTO_RISK_PER_TRADE_USD": text(self.crypto_risk_per_trade_usd),
+            "CRYPTO_MAX_HOLD_MINUTES": self.crypto_max_hold_minutes,
+        }
+        legacy = {"CRYPTO_STACKED_ENTRIES_ENABLED": False, "CRYPTO_MIN_ENTRY_SPACING_MINUTES": 0,
+                  "CRYPTO_MAX_SYMBOL_NOTIONAL_USD": "0", "CRYPTO_STOP_COOLDOWN_MINUTES": 0,
+                  "CRYPTO_STOP_PCT": "0", "CRYPTO_TARGET_PCT": "0", "CRYPTO_RISK_PER_TRADE_USD": "0",
+                  "CRYPTO_MAX_HOLD_MINUTES": 0}
+        return None if policy == legacy else policy
+
     def review_hash(self):
         from .risk import RiskConfig
         strategy = _strategy(self.strategy_overrides)
@@ -518,6 +618,11 @@ class Config:
                 Decimal(str(self.crypto_max_quote_age_seconds)).normalize())
             settings["crypto_paper_orders"]["momentum_min_rise_pct"] = str(
                 Decimal(str(self.crypto_momentum_min_rise_pct)).normalize())
+            # Absent while every key is at its legacy default, so existing
+            # reviewed hashes are unchanged. Once any key is active, all are hashed.
+            entry_exit = self.crypto_entry_exit_policy()
+            if entry_exit is not None:
+                settings["crypto_paper_orders"]["entry_exit_policy"] = entry_exit
         # Absent unless enabled, so existing reviewed hashes are unchanged.
         if self.accounting_baseline_auto:
             settings["accounting_baseline_auto"] = "empty_inventory_proven_by_broker_v1"
@@ -560,6 +665,7 @@ class Config:
             "crypto_paper_order_host": PAPER_API_HOST,
             "crypto_max_quote_age_seconds": self.crypto_max_quote_age_seconds,
             "crypto_momentum_min_rise_pct": self.crypto_momentum_min_rise_pct,
+            "crypto_entry_exit_policy": self.crypto_entry_exit_policy(),
             "stock_max_trade_age_seconds": self.stock_max_trade_age_seconds,
             "large_cap_entries_enabled": self.large_cap_entries_enabled,
             "forex_watchlist": list(self.forex_watchlist),
