@@ -237,6 +237,10 @@ class SmallCapCandlePatternsIexV1:
         self._paper_equity = None
         self._paper_buying_power = None
         self._paper_cycle_reserved = ZERO
+        # Telemetry only (Execution & Safety Foundation V2): MFE/MAE per trade.
+        # Never read by any entry, exit or sizing decision.
+        from .execution_safety import ExcursionTracker
+        self.excursions = ExcursionTracker()
 
     def set_paper_account(self, *, equity, buying_power) -> None:
         """Use verified paper account funds for sizing; never substitute demo equity."""
@@ -480,6 +484,7 @@ class SmallCapCandlePatternsIexV1:
                                   "initial_qty": int(qty), "kind": pend["kind"],
                                   "target": entry + self.params.first_target_r * r, "partial_done": False,
                                   "realized": ZERO, "opened_at": at}
+        self.excursions.start(symbol, entry, at.isoformat() if hasattr(at, "isoformat") else str(at))
         self.counters.campaigns_total += 1
         self.counters.campaigns_by_symbol[symbol] = self.counters.campaigns_by_symbol.get(symbol, 0) + 1
 
@@ -495,6 +500,8 @@ class SmallCapCandlePatternsIexV1:
         pos = self.positions.get(bar.symbol)
         if pos is None:
             return []
+        self.excursions.observe(bar.symbol, bar.high, None)
+        self.excursions.observe(bar.symbol, bar.low, None)
         p = self.params
         if bar.low <= pos["stop"]:
             return [self._exit(bar.symbol, pos["qty"], "breakeven_stop" if pos["partial_done"] else "stop",
@@ -550,6 +557,13 @@ class SmallCapCandlePatternsIexV1:
         if d(c.realized_pnl) <= -self.caps.daily_loss:
             c.halted_reason = "daily_loss_limit"
         return total
+
+    def excursion_summary(self, symbol: str, entry, qty, exit_price=None) -> dict:
+        """MFE/MAE for the latest trade in `symbol` (telemetry only)."""
+        try:
+            return self.excursions.summary(symbol, entry, qty, exit_price=exit_price)
+        except Exception:
+            return {}
 
     def diagnostics(self) -> dict:
         return plain({"profile": PROFILE_ID, "config_id": self.params.config_id, "can_trade": self.can_trade,

@@ -14,6 +14,7 @@ from .alpaca import BrokerError, PaperDisabled, parse_time
 from .data import SnapshotBuilder
 from .day_trade_core import REGULAR_CLOSE, SessionClock
 from .journal import Journal, canonical_json
+from .execution_safety import stock_daily_loss_cutoff_hit
 from .ledger import paper_session_ledger_fresh, paper_session_ledger_valid
 from .lease import WorkerLease
 from .models import NY, plain
@@ -393,6 +394,10 @@ class PaperSession:
         errors = []
         ledger = session_ledger if isinstance(session_ledger, dict) else {}
         ledger_valid = paper_session_ledger_valid(ledger, start)
+        # Execution & Safety Foundation V2: no NEW stock entries once today's
+        # net stock P&L reaches the cutoff. Exits and reconciliation continue.
+        if allow_entries and stock_daily_loss_cutoff_hit(self.config, ledger):
+            allow_entries = False
         if market_skip_reason:
             errors.append(market_skip_reason)
         elif not ledger_valid:

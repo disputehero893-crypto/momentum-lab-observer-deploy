@@ -26,6 +26,7 @@ from .crypto_costs import (ADOPTION_FEE_TOLERANCE, NET_STOP_LOSS, TAKER_FEE_RATE
                            quote_spread_bps, round_qty_down)
 from .crypto_inventory import SELL_REVIEW_STATUSES, recovered_inventory
 from .crypto_pnl import fill_pnl_attribution, realized_risk_pnl, replay_crypto_pnl
+from .execution_safety import CRYPTO_DAILY_LOSS_CUTOFF, ExcursionTracker, crypto_daily_loss_cutoff_hit
 from .crypto_paper_strategy import (PROTECTIVE_REASONS, RULE_NAME, decide_crypto, exit_policy_from_config,
                                     min_rise_from_config, protection_decision, quote_from_row)
 from .paper_risk import CRYPTO_PAPER_FEED, CRYPTO_PAPER_PAIRS, RiskState, limits_for_risk
@@ -78,6 +79,8 @@ class CryptoPaperLoop:
         self.realized_pnl_unknown = False
         self.inventory_restrictions = {}
         self.last_fill = None
+        # MFE/MAE per held position (Execution & Safety Foundation V2), logged on exit.
+        self.excursions = ExcursionTracker()
         self._load_book()
 
     @property
@@ -229,6 +232,8 @@ class CryptoPaperLoop:
         Stacking off: a held position or a pending/unsettled buy for the pair
         blocks a new buy, which closes the race with the position_open guard."""
         config = self.config
+        if crypto_daily_loss_cutoff_hit(config, self._risk_pnl()):
+            return CRYPTO_DAILY_LOSS_CUTOFF
         if not getattr(config, "crypto_stacked_entries_enabled", False):
             held = self.positions.get(pair)
             if (held is not None and not held.get("dust")) or any(
@@ -589,10 +594,12 @@ class CryptoPaperLoop:
             if isinstance(pending.get("fill_context"), dict):
                 fill["fill_context"] = dict(pending["fill_context"])
             if side == "buy":
-                fill.update(stop_price=stop_price, net_qty=_money(filled - buy_fee_qty), buy_fee_qty=_money(buy_fee_qty))
+                fill.update(stop_price=stop_price, net_qty=_money(filled - buy_fee_qty), buy_fee_qty=_money(buy_fee_qty),
+                            buy_fee_usd=_money(buy_fee_qty * price), fee_usd=_money(buy_fee_qty * price))
             else:
                 fill.update(entry_price=_money(entry), pnl=_money(pnl), sell_fee_usd=_money(sell_fee_usd),
-                            allocated_cost_basis_usd=_money(allocated_basis))
+                            fee_usd=_money(sell_fee_usd), allocated_cost_basis_usd=_money(allocated_basis),
+                            **self.excursions.summary(pair, entry, filled, exit_price=price))
         self._record_position(pair, qty, entry, client_id, realized=self.realized + pnl, basis=basis,
                               opened_at=opened_at, stop_price=stop_price,
                               anchor=client_id, exit_due=exit_due, retry_after=retry_after, fill=fill)
@@ -601,6 +608,10 @@ class CryptoPaperLoop:
             self._note_fill_times(pair, fill, observed_at)
         if fill is not None and side == "sell":
             self._attribute_fill(fill, observed_at)
+        if fill is not None and side == "buy" and not prior_qty:
+            self.excursions.start(pair, price, observed_at)
+        elif not qty:
+            self.excursions.clear(pair)
         if qty:
             self.positions[pair] = {"qty": qty, "entry": entry, "sell_anchor": client_id,
                                     "cost_basis_usd": basis, "opened_at": opened_at, "stop_price": stop_price,
@@ -737,6 +748,8 @@ class CryptoPaperLoop:
                 decisions.append({"pair": quote["pair"], "action": "hold", "reason": "out_of_order_quote"})
                 continue
             quote["advanced"] = self._remember(quote)
+            if quote["pair"] in self.positions:
+                self.excursions.observe(quote["pair"], quote["bid"], quote["source_at"].isoformat())
             quotes.append(quote)
 
         acted = False
