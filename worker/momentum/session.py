@@ -19,7 +19,7 @@ from .lease import WorkerLease
 from .models import NY, plain
 from .presets import PROFILE_LIQUID_IEX_V2
 from .risk import RiskConfig, RiskManager
-from .strategy import evaluate_setup, evaluate_exit, load_strategy
+from .strategy import compute_rvol, evaluate_setup, evaluate_exit, load_strategy
 from . import stock_quote_fallback
 from .ai_advisor import AIAdvisor, PRIORITY
 from .ai_cotrade import build_ai_intent
@@ -34,6 +34,23 @@ def whole(value):
     if not number.is_finite() or number < 0 or number != number.to_integral_value():
         raise ValueError("Nonnegative whole-share quantity required")
     return int(number)
+
+
+def _rvol_log_metrics(snapshot, strategy):
+    """Telemetry only: the RVOL the large-cap strategy uses (cumulative volume since
+    04:00 ET / prior 30-session same-clock mean) plus its threshold, so rejections
+    made before the RVOL gate (stale quote/trade, spread) still show the value.
+    Never read by risk, sizing or submission."""
+    out = {"min_rvol": str(getattr(strategy, "min_rvol", ""))}
+    try:
+        feed = snapshot.get("feed") if isinstance(snapshot, dict) else None
+        value = compute_rvol(snapshot.get("rvol", {}), snapshot.get("now"), feed,
+                             getattr(strategy, "rvol_sessions", 30))
+        out["rvol"] = str(value)
+    except Exception as exc:  # same InputError codes the strategy reports as reasons
+        out["rvol"] = None
+        out["rvol_unavailable"] = str(getattr(exc, "code", None) or type(exc).__name__)
+    return out
 
 
 class PaperSession:
@@ -554,6 +571,7 @@ class PaperSession:
                     max_trade_age_seconds=getattr(self.config, "stock_max_trade_age_seconds", None))
                 if fallback is not None:
                     decisions[-1]["quote_fallback_observation"] = fallback
+                decisions[-1]["rvol_log"] = _rvol_log_metrics(snapshot, self.strategy)
                 if ai is not None:
                     decisions[-1]["ai_signal"] = self._ai_safe(lambda: signal.to_dict()) if signal is not None else None
                 opening_for_symbol = ([order for order in evidence["opening"] if order["symbol"] == symbol]

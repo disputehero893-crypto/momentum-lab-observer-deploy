@@ -249,6 +249,63 @@ def record_day_trade_exits(worker, logger, result):
             state["day_trade_orders"].add(client_id)
 
 
+def record_day_trade_entries(worker, logger, result):
+    """Log submitted day-trade (stock) entry orders as entry + paper_order rows.
+
+    Mirrors record_day_trade_exits: event keys ``entry:day-trade:<client_id>`` and
+    ``paper-order:day-trade:<client_id>`` are stable per broker client_order_id, and
+    paper_events ignores duplicate (owner_id, event_key), so re-logging is a no-op.
+    Telemetry only; never places, changes or cancels an order.
+    """
+    day_trade = result.get("day_trade") or {}
+    state = _feed_state(worker, logger)
+    state.setdefault("day_trade_entries", set())
+    at = result.get("completed_at")
+    for action in day_trade.get("actions", ()) or ():
+        if not isinstance(action, dict):
+            continue
+        if action.get("kind") != "day_trade_entry" or action.get("submitted") is not True:
+            continue
+        client_id = action.get("client_order_id")
+        if not client_id or not action.get("symbol"):
+            continue
+        if client_id in state["day_trade_entries"]:
+            continue
+        payload = {"symbol": action["symbol"], "side": "buy", "qty": action.get("qty"),
+                   "client_order_id": client_id, "asset_class": "stock",
+                   "pattern": action.get("pattern"), "strategy_version": day_trade.get("profile")}
+        if action.get("limit_price") is not None:
+            payload["limit_price"] = str(action["limit_price"])
+        details = action.get("entry_details")
+        if isinstance(details, dict):
+            for key in ("stop_price", "target_price", "setup_id", "strategy", "timeframe",
+                        "signal_at", "order_observed_at", "submitted_at", "fill_price"):
+                value = details.get(key)
+                payload[key] = None if value is None else str(value)
+            if payload.get("pattern") is None and details.get("pattern") is not None:
+                payload["pattern"] = details["pattern"]
+        logger.log_trade_event("entry", payload=payload,
+                               event_key="entry:day-trade:" + str(client_id), occurred_at=at)
+        if client_id not in state["day_trade_orders"]:
+            logger.log_paper_order(client_order_id=client_id, side="buy", symbol=action["symbol"],
+                                   qty=action.get("qty"), status="submitted",
+                                   event_key="paper-order:day-trade:" + str(client_id), occurred_at=at)
+            state["day_trade_orders"].add(client_id)
+        state["day_trade_entries"].add(client_id)
+
+
+def _signal_metrics(decision):
+    """Logged metrics for a large-cap session decision: risk flag plus the
+    telemetry-only rvol / min_rvol attached by PaperSession (see _rvol_log_metrics)."""
+    metrics = {"risk_accepted": (decision.get("risk") or {}).get("accepted")}
+    rvol_log = decision.get("rvol_log")
+    if isinstance(rvol_log, dict):
+        for key in ("rvol", "min_rvol", "rvol_unavailable"):
+            if key in rvol_log:
+                metrics[key] = rvol_log[key]
+    return metrics
+
+
 def record_candle_decisions(worker, logger):
     """Ship at most 250 candles per cycle, with a durable replay cursor."""
     if getattr(worker, "day_trade", None) is None or not hasattr(worker, "journal"):
@@ -292,6 +349,7 @@ def record_cycle(worker, result):
         # of this cycle's writes so a slow Supabase cannot stall the loop further.
         record_crypto_paper(worker, logger, result)
         record_day_trade_exits(worker, logger, result)
+        record_day_trade_entries(worker, logger, result)
     except Exception as exc:
         LOG.warning("paper run trade-event logging failed: %s", type(exc).__name__)
         return
@@ -346,7 +404,7 @@ def record_cycle(worker, result):
                 symbol=symbol,
                 accepted=bool(strategy.get("accepted")),
                 reasons=tuple(strategy.get("reasons") or ()),
-                metrics={"risk_accepted": (decision.get("risk") or {}).get("accepted")},
+                metrics=_signal_metrics(decision),
                 event_key="signal:" + logger.run_key + ":" + cycle_id + ":" + str(symbol) + ":" + str(index),
                 occurred_at=result.get("completed_at"),
             )

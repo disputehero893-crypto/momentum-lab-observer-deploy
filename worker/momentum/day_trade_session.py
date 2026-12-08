@@ -816,6 +816,7 @@ class DayTradeEquitySession:
             if not decision.accepted:
                 continue
             intent = dict(decision.intent or {})
+            signal_observed_at = intent.get("observed_at")  # bar-end time of the signal (telemetry)
             sym = intent.get("symbol")
             action = {"kind": None, "symbol": sym, "submitted": False, "pattern": intent.get("pattern")}
             try:
@@ -886,10 +887,28 @@ class DayTradeEquitySession:
                         action["paper_intent_reason"] = reason
                         if approved:
                             self._note_candidate(intent, submitted=False, outcome="entry_intent")
-                            self.provider.submit(intent, self.journal, run_id, quote=quote, guard=guard("buy"),
-                                                 scope=self.scope)
+                            submitted = self.provider.submit(intent, self.journal, run_id, quote=quote, guard=guard("buy"),
+                                                             scope=self.scope)
                             action["submitted"] = True
                             status["orders_submitted"] += 1
+                            # Telemetry only: lets paper_run_hooks log the entry with the
+                            # broker client_order_id (same idempotent key style as exits).
+                            if isinstance(submitted, dict) and submitted.get("status") != "rejected":
+                                action["client_order_id"] = submitted.get("client_order_id")
+                                action["qty"] = intent.get("qty")
+                                action["limit_price"] = intent.get("limit_price", intent.get("entry_limit"))
+                                action["entry_details"] = {
+                                    "stop_price": intent.get("stop_price"),
+                                    "target_price": intent.get("target_price"),
+                                    "pattern": intent.get("pattern"),
+                                    "setup_id": intent.get("setup_id"),
+                                    "strategy": intent.get("profile") or self.profile,
+                                    "timeframe": intent.get("timeframe"),
+                                    "signal_at": signal_observed_at,
+                                    "order_observed_at": intent.get("observed_at"),
+                                    "submitted_at": submitted.get("submitted_at") or submitted.get("created_at"),
+                                    "fill_price": submitted.get("filled_avg_price"),
+                                }
             except Exception as exc:
                 action["error"] = str(exc)[:120] if isinstance(exc, PaperDisabled) else type(exc).__name__
                 action["error_code"] = (_SUBMISSION_REFUSALS.get(str(exc), "submission_refused")
