@@ -10,6 +10,7 @@ import re
 
 PAPER_API_HOST = "https://paper-api.alpaca.markets"
 DATA_API_HOST = "https://data.alpaca.markets"
+DAY_TRADE_WATCH_POLICIES = ("small_cap_gates", "market_movers")
 SYMBOL = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}$")
 
 def _strategy(overrides):
@@ -189,6 +190,11 @@ class Config:
     day_trade_profile: str = ""
     day_trade_float_facts: tuple = field(default=(), repr=False)
     day_trade_float_mode: str = "legacy"
+    # DAY_TRADE_WATCH_POLICY (Derek, 2026-12-08: "no guard rails on what it's
+    # watching ... looking for movers"). small_cap_gates = legacy float/price/
+    # gain/RVOL scanner gates; market_movers = whole-market Alpaca movers and
+    # most-actives with no watch-side filters. Order risk controls are unchanged.
+    day_trade_watch_policy: str = "small_cap_gates"
     sec_edgar_user_agent: str = field(default="", repr=False)
     db_path: str = "./data/momentum.sqlite3"
     export_dir: str = "./exports"
@@ -224,6 +230,8 @@ class Config:
     def __post_init__(self):
         if self.day_trade_float_mode not in ("legacy", "sec_outstanding"):
             raise ConfigError("DAY_TRADE_FLOAT_MODE must be legacy or sec_outstanding")
+        if self.day_trade_watch_policy not in DAY_TRADE_WATCH_POLICIES:
+            raise ConfigError("DAY_TRADE_WATCH_POLICY must be small_cap_gates or market_movers")
         if self.day_trade_float_mode == "sec_outstanding":
             from .sec_float import valid_sec_user_agent
             if not valid_sec_user_agent(self.sec_edgar_user_agent):
@@ -460,6 +468,7 @@ class Config:
                 day_trade_profile=_day_trade_profile(env.get("DAY_TRADE_PROFILE", "")),
                 day_trade_float_facts=float_facts,
                 day_trade_float_mode=env.get("DAY_TRADE_FLOAT_MODE", "legacy").strip().lower(),
+                day_trade_watch_policy=env.get("DAY_TRADE_WATCH_POLICY", "small_cap_gates").strip().lower(),
                 sec_edgar_user_agent=env.get("SEC_EDGAR_USER_AGENT", "").strip(),
                 db_path=env.get("JOURNAL_PATH", "./data/momentum.sqlite3"),
                 export_dir=env.get("EXPORT_DIR", "./exports"),
@@ -644,6 +653,9 @@ class Config:
                 from .sec_float import SEC_FLOAT_POLICY, SEC_SHARE_MAX_AGE_DAYS
                 settings["day_trade_profile"]["float_provider_policy"] = {
                     "source": SEC_FLOAT_POLICY, "max_report_age_days": SEC_SHARE_MAX_AGE_DAYS}
+            if self.day_trade_watch_policy != "small_cap_gates":
+                from .day_trade_data import MARKET_MOVERS_POLICY
+                settings["day_trade_profile"]["watch_policy"] = MARKET_MOVERS_POLICY
             if self.day_trade_float_facts:
                 settings["day_trade_profile"]["verified_float_facts"] = sorted(
                     fact.review_value() for fact in self.day_trade_float_facts)
@@ -694,6 +706,7 @@ class Config:
             "day_trade_profile": self._day_trade_report(),
             "day_trade_verified_float_fact_count": len(self.day_trade_float_facts),
             "day_trade_float_mode": self.day_trade_float_mode,
+            "day_trade_watch_policy": self.day_trade_watch_policy,
             "quote_max_age_seconds": self.quote_max_age_seconds,
             "order_ttl_seconds": self.order_ttl_seconds,
             "strategy_overrides": self.strategy_overrides, "risk_overrides": self.risk_overrides,

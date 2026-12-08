@@ -105,13 +105,25 @@ class CryptoSegregationTests(unittest.TestCase):
         self.assertEqual(observation.kind, SEGREGATED_KIND)
         self.assertEqual(observation.segregation["pair"], "BTC/USD")
 
+    def test_symbol_less_usd_cfee_debit_is_segregated_as_crypto_fee(self):
+        # Alpaca paper posts the USD leg of a crypto sell fee as a CFEE with no
+        # symbol and no qty (seen live 2026-12-08). CFEE is the crypto-fee type.
+        for amount in ("-2.51", "-0.04", "0"):
+            with self.subTest(amount=amount):
+                observation = normalize_activity(fee(1, activity_type="CFEE", net_amount=amount))
+                self.assertEqual(observation.kind, SEGREGATED_KIND)
+                self.assertEqual(observation.segregation["pair"], "USD_CRYPTO_FEE")
+                self.assertIsNone(observation.record)
+
     def test_unreviewed_or_ambiguous_non_equity_rows_still_block(self):
         cases = [(crypto_fill(1, symbol="DOGE/USDT"), "unreviewed_non_equity_asset"),
                  (crypto_fill(1, symbol="DEMO-A"), "unreviewed_non_equity_asset"),
                  (fill(1, symbol="BTC/USD", asset_class="us_option"), "non_equity_asset_class_conflict"),
                  (crypto_fill(1, side="sell_short"), "unsupported_fill_asset_or_side"),
                  (cfee(1, symbol="DOGEUSDT"), "unattributed_non_equity_fee"),
-                 (fee(1, activity_type="CFEE"), "unattributed_non_equity_fee")]
+                 (fee(1, activity_type="CFEE", net_amount="0.02"), "unattributed_non_equity_fee"),
+                 (fee(1, activity_type="CFEE", asset_class="us_equity"), "unattributed_non_equity_fee"),
+                 (fee(1, activity_type="CFEE", qty="-0.001"), "unattributed_non_equity_fee")]
         for row, blocker in cases:
             with self.subTest(blocker=blocker, symbol=row.get("symbol")):
                 observation = normalize_activity(row)
@@ -153,6 +165,22 @@ class CertificationTests(unittest.TestCase):
         self.assertTrue(result.rescan_matched and result.positions_matched)
         self.assertEqual(provider.scans, 2)
         self.assertGreater(batch.coverage["page_count"], 2)  # short pages were not treated as terminal
+
+    def test_live_shaped_symbol_less_usd_cfee_rows_certify(self):
+        # Shape seen on the shared paper account 2026-12-08: crypto fills, CFEE
+        # in the asset (BTCUSD, qty) and CFEE in USD with no symbol or qty.
+        usd_fee = fee(4, activity_type="CFEE", net_amount="-2.51", status="executed", currency="USD")
+        provider = Provider([crypto_fill(1), crypto_fill(2, side="sell"), cfee(3), usd_fee],
+                            [{"symbol": "BTCUSD", "qty": "0.001", "asset_class": "crypto"}])
+        batch, result = certify(provider)
+        self.assertEqual(batch.coverage["blockers"], [])
+        self.assertTrue(result.complete, result.reasons)
+        self.assertEqual(result.segregated_non_equity_count, 4)
+        self.assertEqual(batch.coverage["segregated_non_equity_by_pair"].get("USD_CRYPTO_FEE"), 1)
+        credit = Provider([crypto_fill(1), fee(4, activity_type="CFEE", net_amount="2.51")])
+        _, blocked = certify(credit)
+        self.assertFalse(blocked.complete)
+        self.assertIn("activity_import_has_blockers", blocked.reasons)
 
     def test_crypto_activity_and_positions_do_not_block_equity_certification(self):
         provider = Provider([fill(1), crypto_fill(2), cfee(3)],

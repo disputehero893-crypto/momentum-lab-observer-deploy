@@ -38,6 +38,9 @@ EVENT_PREFIX = "day_trade"
 REQUESTED = EVENT_PREFIX + "_order_requested"
 TERMINAL = {"filled", "canceled", "expired", "rejected", "replaced"}
 MAX_SYMBOLS = 9                    # one bounded bar request per cycle (API max 10)
+MOVERS_MAX_EVAL = 27               # market_movers: top-ranked movers get bars (3 bounded requests)
+MOVERS_ASSET_CHECKS_PER_SCAN = 40  # new tradability lookups per scan (cached for the day)
+MOVERS_MAX_SCAN_ROWS = 200
 SCAN_INTERVAL_SECONDS = 60.0
 CANDLE_JOURNAL_RUN = "paper-candles"
 CANDLE_JOURNAL_EVENT = "paper_candle_decisions"
@@ -114,14 +117,24 @@ def foreign_filter(watchlist, claims: tuple[frozenset, frozenset]):
 
 # Fields we may keep from a scan_log row. Headlines, news text and raw provider
 # payloads stay out of paper_events (tickers, score, reasons, timestamp only).
-_SCAN_SCORE_KEYS = ("rank", "iex_pace_rvol", "iex_rvol_raw", "float_shares", "float_evidence", "fresh_catalyst")
+_SCAN_SCORE_KEYS = ("rank", "iex_pace_rvol", "iex_rvol_raw", "float_shares", "float_evidence", "fresh_catalyst",
+                    "pct_change", "last", "sources", "tradable")
 _MAX_SCAN_ROWS = 50
 
 
-def scanner_picks_payload(scan_log, *, scanned_at, profile) -> dict:
-    """Compact, non-secret record of one scanner pass, safe for paper_events."""
+def scanner_picks_payload(scan_log, *, scanned_at, profile, watch_policy=None) -> dict:
+    """Compact, non-secret record of one scanner pass, safe for paper_events.
+
+    ``market_movers`` keeps up to 200 rows in scanner rank order; the legacy
+    policy keeps the first 50 symbols alphabetically, as before.
+    """
     picks = []
-    for symbol, row in list(sorted((scan_log or {}).items()))[:_MAX_SCAN_ROWS]:
+    items = sorted((scan_log or {}).items())
+    limit = _MAX_SCAN_ROWS
+    if watch_policy == "market_movers":
+        items = sorted(items, key=lambda item: ((item[1] or {}).get("rank") or 10_000, item[0]))
+        limit = MOVERS_MAX_SCAN_ROWS
+    for symbol, row in items[:limit]:
         row = row or {}
         item = {
             "symbol": str(symbol),
@@ -134,6 +147,8 @@ def scanner_picks_payload(scan_log, *, scanned_at, profile) -> dict:
             value = row[key]
             if key == "fresh_catalyst":
                 item[key] = bool(value)
+            elif key == "sources":
+                item[key] = [str(source) for source in value][:4] if isinstance(value, (list, tuple)) else []
             elif isinstance(value, bool):
                 item[key] = value
             elif isinstance(value, int) and not isinstance(value, bool):
@@ -145,7 +160,7 @@ def scanner_picks_payload(scan_log, *, scanned_at, profile) -> dict:
         stamp = scanned_at.isoformat()
     else:
         stamp = str(scanned_at)
-    return {
+    payload = {
         "profile": profile,
         "scanned_at": stamp,
         "scanned_symbols": len(picks),
@@ -153,6 +168,10 @@ def scanner_picks_payload(scan_log, *, scanned_at, profile) -> dict:
         "picks": picks,
         "mode": "paper",
     }
+    if watch_policy is not None:
+        payload["watch_policy"] = watch_policy
+        payload["total_scanned"] = len(scan_log or {})
+    return payload
 
 
 class DayTradeEquitySession:
@@ -168,11 +187,13 @@ class DayTradeEquitySession:
         self.advisor = advisor
         self.profile = config.day_trade_profile
         self.exploration = getattr(config, "paper_exploration_enabled", False)
-        self.params = CandleIexV1Params(paper_exploration_enabled=self.exploration)
+        self.watch_policy = getattr(config, "day_trade_watch_policy", "small_cap_gates")
+        self.params = CandleIexV1Params(paper_exploration_enabled=self.exploration, watch_policy=self.watch_policy)
         self.risk_config = RiskConfig(**config.risk_overrides)
         self.providers = providers if providers is not None else build_provider_set(
             os.environ if env is None else env, float_facts=config.day_trade_float_facts,
-            float_mode=config.day_trade_float_mode, sec_user_agent=config.sec_edgar_user_agent)
+            float_mode=config.day_trade_float_mode, sec_user_agent=config.sec_edgar_user_agent,
+            watch_policy=self.watch_policy)
         self.engine = engine or SmallCapCandlePatternsIexV1(self.risk_config, self.providers,
                                                             data_feed=config.data_feed, params=self.params)
         self.scope = DayTradeScope(PROFILE_ID, self.params.config_id, frozenset(config.watchlist))
@@ -186,6 +207,7 @@ class DayTradeEquitySession:
         self._pending_scan_event: dict | None = None
         self._last_bar: dict[str, datetime] = {}
         self._loaded: set[str] = set()
+        self._tradable: dict[str, bool] = {}
         self.last_evidence: dict | None = None
         self.last_status: dict = {"profile": self.profile, "active": False, "blockers": list(self.blockers)}
 
@@ -222,7 +244,8 @@ class DayTradeEquitySession:
                     "skip_reasons") if key in raw}
             except Exception:
                 float_status = {"last_error": "status_unavailable"}
-        return plain({"last_scan_at": self._last_scan.isoformat() if self._last_scan else None,
+        return plain({"watch_policy": getattr(self, "watch_policy", "small_cap_gates"),
+                      "last_scan_at": self._last_scan.isoformat() if self._last_scan else None,
                       "scanned_symbols": len(scan_log),
                       "candidates": len(getattr(eng, "candidates", {}) or {}),
                       "gate_rejections": dict(sorted(reasons.items(), key=lambda item: (-item[1], item[0]))[:8]),
@@ -256,6 +279,7 @@ class DayTradeEquitySession:
         self.engine.positions, self.engine.pending = {}, {}
         self._day, self._applied, self._last_scan, self._pending_scan_event = day, {}, None, None
         self._last_bar, self._loaded = {}, set()
+        self._tradable = {}
         self._trading_day = False if day.weekday() >= 5 else None
         self._last_calendar_attempt = None
 
@@ -405,6 +429,39 @@ class DayTradeEquitySession:
         stamp = self.clock().isoformat().replace("+00:00", "Z")
         return {"symbol": symbol, "bid": str(q["bp"]), "ask": str(q["ap"]), "timestamp": q.get("t"),
                 "received_at": stamp, "feed": self.config.data_feed}
+
+    def _check_tradable(self) -> None:
+        """market_movers: any active, tradable Alpaca US equity qualifies.
+
+        GET /v2/assets/{symbol} (paper host), cached for the day, at most
+        ``MOVERS_ASSET_CHECKS_PER_SCAN`` new lookups per scan in rank order.
+        A lookup failure is "unknown" and never excludes a symbol; only an
+        explicit inactive / not-tradable / non-us_equity answer does.
+        """
+        lookup = getattr(self.provider, "stock_asset", None)
+        candidates = getattr(self.engine, "candidates", {}) or {}
+        scan_log = getattr(self.engine, "scan_log", {}) or {}
+        ranked = sorted(candidates, key=lambda symbol: (getattr(candidates[symbol], "rank", None) or 10_000, symbol))
+        budget = MOVERS_ASSET_CHECKS_PER_SCAN
+        for symbol in ranked:
+            if symbol not in self._tradable and callable(lookup) and budget > 0:
+                budget -= 1
+                try:
+                    asset = lookup(symbol)
+                    if isinstance(asset, dict):
+                        self._tradable[symbol] = bool(asset.get("tradable") is True and asset.get("status") == "active"
+                                                      and asset.get("class", "us_equity") == "us_equity")
+                except Exception:
+                    pass  # unknown: keep watching; the broker still validates any order
+            known = self._tradable.get(symbol)
+            row = scan_log.get(symbol)
+            if isinstance(row, dict):
+                row["tradable"] = known
+            if known is False:
+                candidates.pop(symbol, None)
+                if isinstance(row, dict):
+                    row["passed"] = False
+                    row["reasons"] = list(row.get("reasons") or []) + ["not_tradable_on_alpaca"]
 
     def _bars(self, symbols, now) -> list[DTBar]:
         if not symbols:
@@ -671,9 +728,12 @@ class DayTradeEquitySession:
                 self._last_scan = now
                 try:
                     self.engine.refresh_candidates(now)
+                    if self.watch_policy == "market_movers":
+                        self._check_tradable()
                     self._pending_scan_event = scanner_picks_payload(
                         getattr(self.engine, "scan_log", {}) or {},
-                        scanned_at=now, profile=self.profile)
+                        scanned_at=now, profile=self.profile,
+                        watch_policy=self.watch_policy if self.watch_policy != "small_cap_gates" else None)
                 except Exception:
                     status["errors"].append("day_trade_scanner_failed")
             symbols = sorted(self.engine.positions)
@@ -683,7 +743,8 @@ class DayTradeEquitySession:
                 symbols.extend(s for s in ranked
                                if s not in self.engine.positions and self.scope.allows(s))
             try:
-                selected = symbols if self.exploration else symbols[:MAX_SYMBOLS]
+                selected = (symbols if self.exploration else
+                            symbols[:MOVERS_MAX_EVAL] if self.watch_policy == "market_movers" else symbols[:MAX_SYMBOLS])
                 for offset in range(0, len(selected), MAX_SYMBOLS):
                     for bar in self._bars(selected[offset:offset + MAX_SYMBOLS], now):
                         evaluated = self.engine.on_bar(bar)

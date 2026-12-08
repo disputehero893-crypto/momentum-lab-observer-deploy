@@ -202,8 +202,9 @@ class ActivityNormalizationTests(unittest.TestCase):
             self.assertEqual(observation.kind, "unsupported")
             self.assertIsNone(observation.record)
             self.assertIn("unsupported_account_activity", observation.blockers)
-        # A crypto fee not attributable to a reviewed pair is never segregated.
-        observation = normalize_activity(fee(activity_type="CFEE"))
+        # A crypto fee not attributable to a reviewed pair is never segregated
+        # (a symbol-less USD debit is the crypto sell-fee leg; a credit is not).
+        observation = normalize_activity(fee(activity_type="CFEE", net_amount="0.0231"))
         self.assertEqual(observation.kind, "unsupported")
         self.assertIn("unattributed_non_equity_fee", observation.blockers)
 
