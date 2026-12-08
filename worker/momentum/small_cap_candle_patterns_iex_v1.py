@@ -47,11 +47,19 @@ GLOBAL_MAX_OPEN_STOCK_POSITIONS = 1
 ALLOWED_FEEDS = ("iex", "sip")
 
 
-def provider_blockers(providers: ProviderSet | None, data_feed: str, *, paper_exploration_enabled=False) -> list[str]:
-    """Float and a gainers scanner are required; news is optional (catalyst when available)."""
+WATCH_POLICIES = ("small_cap_gates", "market_movers")
+
+
+def provider_blockers(providers: ProviderSet | None, data_feed: str, *, paper_exploration_enabled=False,
+                      watch_policy="small_cap_gates") -> list[str]:
+    """Float and a gainers scanner are required; news is optional (catalyst when available).
+
+    ``market_movers`` needs only the scanner: float is not a watch requirement.
+    """
     providers = providers or ProviderSet()
     reasons = []
-    if not paper_exploration_enabled and not isinstance(providers.float_provider, FloatProvider):
+    if (not paper_exploration_enabled and watch_policy != "market_movers"
+            and not isinstance(providers.float_provider, FloatProvider)):
         reasons.append("float_provider_missing")
     if not isinstance(providers.gainers_scanner, GainersScanner):
         reasons.append("gainers_scanner_missing")
@@ -63,6 +71,10 @@ def provider_blockers(providers: ProviderSet | None, data_feed: str, *, paper_ex
 @dataclass(frozen=True)
 class CandleIexV1Params:
     paper_exploration_enabled: bool = False
+    # "small_cap_gates" (legacy five-factor scanner gate) or "market_movers"
+    # (Derek 2026-12-08: no watch-side guard rails; every scanner mover is a
+    # candidate). Order controls below (stops, chase, sizing, caps) still apply.
+    watch_policy: str = "small_cap_gates"
     # Scanner gate (Ross's five factors, RVOL made IEX-relative)
     min_price: Decimal = Decimal("2")
     max_price: Decimal = Decimal("20")
@@ -109,6 +121,8 @@ class CandleIexV1Params:
             raise ValueError(f"{PROFILE_ID} is regular-session only in paper")
         if self.min_price <= 0 or self.max_price <= self.min_price:
             raise ValueError("invalid price band")
+        if self.watch_policy not in WATCH_POLICIES:
+            raise ValueError("watch_policy must be small_cap_gates or market_movers")
         if self.catalyst_policy not in {"prefer", "require"}:
             raise ValueError("catalyst_policy must be prefer or require")
         if not self.timeframes or not set(self.timeframes) <= {"1m", "5m"}:
@@ -121,6 +135,8 @@ class CandleIexV1Params:
         settings = asdict(self)
         if not self.paper_exploration_enabled:
             settings.pop("paper_exploration_enabled")
+        if self.watch_policy == "small_cap_gates":
+            settings.pop("watch_policy")  # legacy config_id unchanged
         return sha256(json.dumps(plain(settings), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -175,6 +191,14 @@ def candidate_gate(row: ScannerRow, float_shares: int | None, catalyst: Catalyst
     info = {"rank": row.rank, "float_shares": float_shares, "iex_rvol_raw": row.rvol, "iex_pace_rvol": pace,
             "fresh_catalyst": fresh,
             "catalyst": None if catalyst is None else {"headline": catalyst.headline, "source": catalyst.source}}
+    if params.watch_policy == "market_movers":
+        # Watch everything the movers scanner returns. Legacy gate results are
+        # kept for the record only; missing price/float/news never excludes.
+        info["legacy_filter_reasons"] = list(reasons)
+        info["pct_change"] = row.pct_change
+        info["last"] = row.last
+        info.pop("catalyst", None)
+        return True, [], info
     if params.paper_exploration_enabled:
         info["legacy_filter_reasons"] = list(reasons)
         reasons = [reason for reason in reasons if enforce_verified_float
@@ -199,7 +223,8 @@ class SmallCapCandlePatternsIexV1:
         self.providers = providers or ProviderSet()
         self.data_feed = data_feed
         self.blockers = provider_blockers(self.providers, data_feed,
-                                         paper_exploration_enabled=self.params.paper_exploration_enabled)
+                                         paper_exploration_enabled=self.params.paper_exploration_enabled,
+                                         watch_policy=self.params.watch_policy)
         self.caps = candle_caps(self.params, risk_config)
         self.counters = DayCounters.from_state((state or {}).get("counters"))
         self.positions: dict[str, dict] = {}
@@ -237,21 +262,25 @@ class SmallCapCandlePatternsIexV1:
         p = self.providers
         self.candidates, self.catalysts, self.scan_log = {}, {}, {}
         rows = list(p.gainers_scanner.scan(as_of))
-        begin_float_scan = getattr(p.float_provider, "begin_scan", None)
+        movers = self.params.watch_policy == "market_movers"
+        sources = getattr(p.gainers_scanner, "sources", None) if movers else None
+        begin_float_scan = None if movers else getattr(p.float_provider, "begin_scan", None)
         if callable(begin_float_scan):
             begin_float_scan((row.symbol for row in rows), as_of)
         enforce_float = getattr(p.float_provider, "enforce_in_exploration", False) is True
         for row in rows:
             catalyst = None
-            if isinstance(p.catalyst_provider, CatalystProvider):
+            if not movers and isinstance(p.catalyst_provider, CatalystProvider):
                 catalyst = p.catalyst_provider.latest_catalyst(row.symbol, as_of)
             float_shares = (p.float_provider.float_shares(row.symbol, as_of)
-                            if isinstance(p.float_provider, FloatProvider) else None)
+                            if not movers and isinstance(p.float_provider, FloatProvider) else None)
             ok, reasons, info = candidate_gate(row, float_shares,
                                                catalyst, as_of, self.params,
                                                enforce_verified_float=enforce_float)
             if callable(begin_float_scan):
                 info["float_evidence"] = "reported_shares_outstanding_upper_bound"
+            if isinstance(sources, dict) and sources.get(row.symbol):
+                info["sources"] = list(sources[row.symbol])
             self.scan_log[row.symbol] = plain({"passed": ok, "reasons": reasons, **info})
             if ok:
                 self.candidates[row.symbol] = row
@@ -396,7 +425,8 @@ class SmallCapCandlePatternsIexV1:
             return self._reject("stop_wider_than_max_pct", symbol=sym, risk_per_share=entry - stop)
         if not p.paper_exploration_enabled and entry - trigger > p.max_chase_r * risk_ps:
             return self._reject("entry_extended_past_trigger", symbol=sym)
-        if not p.paper_exploration_enabled and not (p.min_price <= entry <= p.max_price):
+        if (not p.paper_exploration_enabled and p.watch_policy != "market_movers"
+                and not (p.min_price <= entry <= p.max_price)):
             return self._reject("price_outside_2_20", symbol=sym)
         cost = cost_allowance(entry, self.caps.cost_floor)
         loss_left = self.caps.daily_loss + d(c.realized_pnl)

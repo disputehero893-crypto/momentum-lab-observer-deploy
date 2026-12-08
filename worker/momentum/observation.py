@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 
-from .activities import ActivityImportError, fetch_activities, timestamp_parts
+from .activities import SEGREGATED_KIND, ActivityImportError, crypto_paper_pair, fetch_activities, timestamp_parts
 from .activity_completeness import apply_certification, certify_import
 from .alpaca import BrokerError, PaperClient, PaperDisabled, parse_time
 from .data import SnapshotBuilder
@@ -131,7 +131,7 @@ class StockPaperClient(PaperClient):
 
 class _ReadOnlyProvider:
     """Also deny mutations on injected providers at the session boundary."""
-    _reads = frozenset({"account", "positions", "open_orders", "order_by_client_id", "crypto_assets",
+    _reads = frozenset({"account", "positions", "open_orders", "order_by_client_id", "crypto_assets", "stock_asset",
                         "calendar", "snapshots", "bars", "observation_bars", "activity_page",
                         "activity_order_identity", "historical_crypto_order_page", "historical_crypto_fill_page"})
 
@@ -225,18 +225,29 @@ def auto_opening_baseline(config, provider, *, account_id, batch, broker_account
               "opening inventory stays unproven", flush=True)
         return None
     observations = list(getattr(batch, "observations", ()) or ())
-    if batch.records or any(o.activity_type in {"FILL", "FEE", "CFEE"} or o.kind != "cash" for o in observations):
+    # Reviewed crypto rows segregated from the equity ledger (the crypto loop's
+    # own fills and fees on this shared paper account) are not equity activity.
+    segregated = [o for o in observations if o.kind == SEGREGATED_KIND]
+    if batch.records or any(o.kind != SEGREGATED_KIND and (o.activity_type in {"FILL", "FEE", "CFEE"} or o.kind != "cash")
+                            for o in observations):
         return None
     try:
         positions = provider.positions()
         orders = provider.open_orders()
     except Exception:
         return None
-    if not isinstance(positions, list) or not isinstance(orders, list) or positions or orders:
+    if not isinstance(positions, list) or not isinstance(orders, list):
         return None
-    value["evidence"] = ("auto: paper broker showed 0 positions, 0 open orders and 0 fills "
-                         f"(all asset classes) from {window_start} to {coverage.get('window_end')} "
-                         f"({len(observations)} non-trade cash activities); empty opening inventory.")
+
+    def _crypto(row):
+        return isinstance(row, dict) and (row.get("asset_class") == "crypto" or (
+            "asset_class" not in row and crypto_paper_pair(row.get("symbol")) is not None))
+    if any(not _crypto(row) for row in positions) or any(not _crypto(row) for row in orders):
+        return None
+    value["evidence"] = ("auto: paper broker showed 0 us_equity positions, 0 us_equity open orders and 0 equity "
+                         f"fills from {window_start} to {coverage.get('window_end')} "
+                         f"({len(observations) - len(segregated)} non-trade cash activities; {len(segregated)} "
+                         "segregated crypto-loop activities excluded); empty equity opening inventory.")
     tmp = path.with_name(path.name + ".tmp")
     try:
         with open(tmp, "x", encoding="utf-8") as handle:

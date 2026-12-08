@@ -115,3 +115,18 @@ python -m unittest discover -s tests -p test_worker_ledger.py -v
 The fixture tests cover FIFO partial exits, inventory carry and session rollover, revisions and cancellations, backdated records, reordered and duplicate imports, durable conflicts, concurrent retry and restart, SQL append-only protection, account/source isolation, unknown/signed/date-only/late fees, explicit simulation, fee allocation residuals, nanosecond ordering and freshness, and independence from the caller's Decimal context.
 
 These fixtures do not prove real Alpaca activity completeness, fee finality, source correction semantics, or broker accounting equivalence. No real credentials or broker calls are used by this module or its tests.
+
+## Shared paper account: crypto-loop fees (2026-12-08)
+
+Alpaca paper posts the USD leg of a crypto sell fee as a `CFEE` activity with
+no `symbol` and no `qty` (for example `net_amount: "-2.51"`). `CFEE` is
+Alpaca's crypto-fee type; equity costs post as `FEE`. Such a debit is now
+segregated like the other crypto-loop rows (pair label `USD_CRYPTO_FEE`) and
+excluded from the equity ledger. A symbol-less `CFEE` credit, one with a `qty`,
+or one tagged with a non-crypto asset class still blocks as
+`unattributed_non_equity_fee`.
+
+`ACCOUNTING_BASELINE_AUTO` proves an empty **equity** opening inventory when
+the scan has no equity fills and the broker shows no us_equity positions or
+open orders; segregated crypto-loop activity and crypto positions/orders no
+longer prevent that proof.

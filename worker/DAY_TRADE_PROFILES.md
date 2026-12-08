@@ -289,3 +289,23 @@ These env keys are in addition to the serve-paper/accounting ones:
 Each public fact needs `symbol` (uppercase stock ticker), `float_shares` (positive whole-share count), `as_of` (timestamp with timezone for the point-in-time fact), and `source` (public HTTPS document URL without query parameters, credentials, or fragment). Supply the share count confirmed from the cited source and check corporate actions before review. Dollar public-float figures and total shares outstanding measure different things. The worker stores at most 100 facts, uses them for seven days from the evidence date, and rejects missing or future facts unless an entitled FMP adapter supplies a value. The worker never fetches the supplied source URL. Readiness exposes the fact count and scan status codes without exposing source URLs.
 
 Selecting the profile or editing its float facts changes the reviewed hash. Recompute against the final environment after verifying the facts. Provider credentials stay out of the review hash. For public-fact definitions, see the [SEC glossary](https://www.sec.gov/resources-small-businesses/glossary).
+
+## `DAY_TRADE_WATCH_POLICY=market_movers` (2026-12-08)
+
+Derek: "There should not be any guard rails on what it's watching. It should be
+looking for movers." With `market_movers`, `small_cap_candle_patterns_iex_v1`
+watches the whole market's movers from Alpaca's free screener: top gainers and
+losers (`/v1beta1/screener/stocks/movers?top=50`) and most-actives by trades and
+by volume (`/v1beta1/screener/stocks/most-actives?top=100`), merged and
+interleaved (up to 200 symbols). No price band, float, % gain, RVOL or news
+requirement decides what is watched; missing data never excludes a symbol. Only
+an explicit Alpaca "not tradable / inactive" asset answer drops a symbol. No FMP
+float or per-symbol news lookups run in this mode. IEX feed only.
+
+The top 27 ranked movers get 1-minute IEX bars each cycle; entries still need a
+candle pattern, and every order control is unchanged (stop placement and width,
+chase limit, $25 risk/trade, $75 daily loss, $1,000 notional, one stock position
+at a time, regular session only, paper host only). `scanner_picks` paper_events
+carry up to 200 rows in rank order with `sources`, `pct_change` and `tradable`.
+The policy is part of the reviewed config hash; the default (`small_cap_gates`)
+keeps the legacy gates and the legacy hash.

@@ -558,13 +558,158 @@ class AlpacaMoversScanner:
                 "last_skip": self.last_skip}
 
 
+# ---- scanner: whole-market movers (DAY_TRADE_WATCH_POLICY=market_movers) -----------
+MARKET_MOVERS_POLICY = "alpaca_screener_movers_and_most_actives_unfiltered_v1"
+MARKET_MOVERS_MAX_SYMBOLS = 200
+
+
+class AlpacaMarketMoversScanner:
+    """Whole-market movers with NO watch-side filters (Derek, 2026-12-08).
+
+    Sources (free Alpaca market data, same keys, GET only):
+
+    * ``/v1beta1/screener/stocks/movers?top=50``: top gainers and top losers by % change.
+    * ``/v1beta1/screener/stocks/most-actives?by=trades&top=100`` and ``?by=volume&top=100``.
+
+    No price band, float, % gain, RVOL or catalyst requirement decides what is watched.
+    Most-actives rows carry no price, so ``last``/``prior_close``/``pct_change`` come from
+    one IEX snapshot read; missing IEX data leaves them at 0 and never drops the symbol.
+    ``rvol`` is informational only (IEX daily-volume ratio for the top of the list).
+    Ranks interleave the sources (trades, gainers, volume, losers) so large-cap
+    actives such as NVDA/TSLA/ANT and small-cap % gainers both reach the top of the list.
+    Lists whose ``last_updated`` is not from today (premarket: previous session) are skipped.
+    """
+
+    name = "alpaca-market-movers"
+    policy = MARKET_MOVERS_POLICY
+
+    def __init__(self, key_id: str, secret: str, *, transport: Transport | None = None, timeout: float = 5.0,
+                 feed: str = "iex", movers_top: int = 50, actives_top: int = 100, rvol_symbols: int = 30,
+                 rvol_days: int = 20, min_history_days: int = 10, max_age_seconds: int = 600, ttl: float = 30.0,
+                 calls_per_minute: int = 30, cooldown: float = 60.0,
+                 clock: Callable[[], float] = _time.monotonic) -> None:
+        if not key_id or not secret:
+            raise ValueError("credentials required")
+        if feed not in {"iex", "sip"}:
+            raise ValueError("feed must be iex or sip")
+        self._headers = _alpaca_headers(key_id, secret)
+        self._client = _Client(transport, timeout, RateLimiter(calls_per_minute, 60.0, clock), clock, cooldown)
+        self._clock, self._ttl, self.feed = clock, ttl, feed
+        self.movers_top = max(1, min(int(movers_top), 50))
+        self.actives_top = max(1, min(int(actives_top), 100))
+        self.rvol_symbols, self.rvol_days, self.min_history_days = rvol_symbols, rvol_days, min_history_days
+        self.max_age_seconds = max_age_seconds
+        self._cache: tuple[float, list[ScannerRow]] | None = None
+        self._lock = threading.Lock()
+        self.last_skip: str | None = None
+        self.last_sources: dict[str, int] = {}
+        self.sources: dict[str, tuple[str, ...]] = {}
+
+    def __repr__(self) -> str:
+        return "AlpacaMarketMoversScanner()"
+
+    def scan(self, as_of: datetime) -> Sequence[ScannerRow]:
+        try:
+            now_utc = _utc(as_of)
+            with self._lock:
+                if self._cache and self._cache[0] > self._clock():
+                    return list(self._cache[1])
+            rows = self._scan(now_utc)
+            with self._lock:
+                self._cache = (self._clock() + self._ttl, rows)
+            return list(rows)
+        except Exception:
+            self._client.last_error = "unexpected"
+            return []
+
+    def _fresh(self, data: Any, as_of: datetime) -> bool:
+        updated = _parse_ts(data.get("last_updated")) if isinstance(data, dict) else None
+        return (updated is not None and local(updated).date() == local(as_of).date()
+                and -5 <= (as_of - updated).total_seconds() <= self.max_age_seconds)
+
+    def _scan(self, as_of: datetime) -> list[ScannerRow]:
+        self.last_skip = None
+        lists: dict[str, list[dict]] = {}
+        movers = self._client.get_json(f"{DATA_API_HOST}/v1beta1/screener/stocks/movers?top={self.movers_top}",
+                                       self._headers)
+        if isinstance(movers, dict) and self._fresh(movers, as_of):
+            lists["gainers"] = [i for i in movers.get("gainers") or [] if isinstance(i, dict)]
+            lists["losers"] = [i for i in movers.get("losers") or [] if isinstance(i, dict)]
+        for by in ("trades", "volume"):
+            data = self._client.get_json(
+                f"{DATA_API_HOST}/v1beta1/screener/stocks/most-actives?by={by}&top={self.actives_top}", self._headers)
+            if isinstance(data, dict) and self._fresh(data, as_of):
+                lists["actives_" + by] = [i for i in data.get("most_actives") or [] if isinstance(i, dict)]
+        if not lists:
+            self.last_skip = "movers_unavailable_or_stale"
+            return []
+        order = ("actives_trades", "gainers", "actives_volume", "losers")
+        merged: dict[str, dict] = {}
+        sources: dict[str, list[str]] = {}
+        depth = max((len(lists.get(name) or []) for name in order), default=0)
+        for i in range(depth):
+            for name in order:
+                items = lists.get(name) or []
+                if i >= len(items):
+                    continue
+                sym = _clean_symbol(items[i].get("symbol"))
+                if sym is None or not SYMBOL.fullmatch(sym):
+                    continue
+                sources.setdefault(sym, []).append(name)
+                merged.setdefault(sym, items[i])
+                if name in {"gainers", "losers"}:
+                    merged[sym] = {**merged[sym], **items[i]}
+        symbols = list(merged)[:MARKET_MOVERS_MAX_SYMBOLS]
+        self.last_sources = {name: len(lists.get(name) or []) for name in order}
+        self.sources = {sym: tuple(sources[sym]) for sym in symbols}
+        need = [sym for sym in symbols if _dec(merged[sym].get("price")) is None
+                or _dec(merged[sym].get("percent_change")) is None]
+        snaps: dict[str, Any] = {}
+        for start in range(0, len(need), 50):
+            chunk = need[start:start + 50]
+            page = self._client.get_json(
+                f"{DATA_API_HOST}/v2/stocks/snapshots?" + urlencode({"symbols": ",".join(chunk), "feed": self.feed}),
+                self._headers)
+            if isinstance(page, dict):
+                snaps.update(page)
+        rows = []
+        for rank, sym in enumerate(symbols, start=1):
+            item = merged[sym]
+            last, pct, change = _dec(item.get("price")), _dec(item.get("percent_change")), _dec(item.get("change"))
+            prior = last - change if last is not None and change is not None else None
+            if last is None or pct is None:
+                snap = snaps.get(sym) if isinstance(snaps.get(sym), dict) else {}
+                trade = snap.get("latestTrade") if isinstance(snap.get("latestTrade"), dict) else {}
+                prev = snap.get("prevDailyBar") if isinstance(snap.get("prevDailyBar"), dict) else {}
+                last = _dec(trade.get("p")) if last is None else last
+                prior = _dec(prev.get("c"))
+                if last is not None and prior is not None and prior > 0:
+                    pct = (last / prior - 1) * 100
+            last = last if last is not None and last.is_finite() and last > 0 else ZERO
+            prior = prior if prior is not None and prior.is_finite() and prior > 0 else ZERO
+            pct = pct if pct is not None and pct.is_finite() else ZERO
+            rows.append(ScannerRow(symbol=sym, last=last, prior_close=prior, pct_change=pct, rvol=ZERO,
+                                   premarket_high=None, rank=rank))
+        top = [row.symbol for row in rows[:self.rvol_symbols]]
+        rvol = self._rvols(top, as_of) if top else {}
+        return [ScannerRow(symbol=r.symbol, last=r.last, prior_close=r.prior_close, pct_change=r.pct_change,
+                           rvol=rvol.get(r.symbol, ZERO), premarket_high=None, rank=r.rank) for r in rows]
+
+    # Same IEX daily-volume ratio as the legacy scanner (informational here).
+    _rvols = AlpacaMoversScanner._rvols
+
+    def status(self) -> dict:
+        return {"provider": self.name, **self._client.counters, "last_error": self._client.last_error,
+                "last_skip": self.last_skip, "sources": dict(self.last_sources)}
+
+
 # ---- opt-in construction ---------------------------------------------------------
 def _flag(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def build_provider_set(env: Mapping[str, str], *, float_facts: tuple[VerifiedFloatFact, ...] = (),
-                       float_mode: str = "legacy", sec_user_agent: str = "",
+                       float_mode: str = "legacy", sec_user_agent: str = "", watch_policy: str = "small_cap_gates",
                        transport: Transport | None = None,
                        clock: Callable[[], float] = _time.monotonic) -> ProviderSet:
     """Construct the adapters only when ``DAY_TRADE_DATA_PROVIDERS_ENABLED`` is true.
@@ -575,6 +720,14 @@ def build_provider_set(env: Mapping[str, str], *, float_facts: tuple[VerifiedFlo
     """
     if not _flag(env.get(ENABLE_FLAG)):
         return ProviderSet()
+    if watch_policy == "market_movers":
+        # Watch side has no float/catalyst requirement: no FMP float or per-symbol
+        # news lookups (they would also exhaust the free request budgets).
+        key_id, secret = env.get("ALPACA_API_KEY", "").strip(), env.get("ALPACA_SECRET_KEY", "").strip()
+        feed = env.get("ALPACA_DATA_FEED", "iex").strip().lower()
+        feed = feed if feed in {"iex", "sip"} else "iex"
+        return ProviderSet(gainers_scanner=AlpacaMarketMoversScanner(
+            key_id, secret, transport=transport, feed=feed, clock=clock) if key_id and secret else None)
     fmp_key = env.get("FMP_API_KEY", "").strip()
     key_id, secret = env.get("ALPACA_API_KEY", "").strip(), env.get("ALPACA_SECRET_KEY", "").strip()
     feed = env.get("ALPACA_DATA_FEED", "iex").strip().lower()

@@ -26,7 +26,10 @@ account may also hold the crypto loop's spot pairs. A FILL whose
 a pair, is kept as a visible ``segregated_non_equity`` observation, counted in
 coverage and logged, and excluded from the equity ledger. Those rows are owned
 by the crypto loop's own accounting. Any other non-equity row (unreviewed
-pair, unattributed crypto fee, unknown type) stays a hard blocker.
+pair, unknown type) stays a hard blocker. A symbol-less CFEE debit in USD is the USD
+leg of a crypto sell fee (CFEE is Alpaca's crypto-fee type; equity costs post as
+FEE), so it is segregated under the ``USD_CRYPTO_FEE`` label; a symbol-less CFEE
+credit, or one tagged with another asset class, still blocks.
 Broker Activity SSE correction/bust semantics are deliberately not projected
 onto Trading REST: correction markers and unknown events remain blockers.
 
@@ -67,6 +70,8 @@ _CORRECTION_FIELDS = ("previous_id", "previous_execution_id", "correction_id", "
 _CORRECTION_TYPES = {"trade_correct", "trade_bust", "correction", "correct", "bust", "reversal"}
 NON_EQUITY_SEGREGATION_RULE = "crypto_paper_pair_segregated_v1"
 SEGREGATED_KIND = "segregated_non_equity"
+# Pair label for symbol-less USD-denominated CFEE (crypto fee) rows; see normalize_activity.
+USD_CRYPTO_FEE_PAIR = "USD_CRYPTO_FEE"
 # Alpaca reports crypto activity symbols as either "BTC/USD" or "BTCUSD".
 _LEGACY_CRYPTO_SYMBOLS = {
     "BTCUSD": "BTC/USD", "ETHUSD": "ETH/USD", "SOLUSD": "SOL/USD",
@@ -315,6 +320,17 @@ def normalize_activity(row, *, order_identity=None):
                                    (), day, cash_change)
     if activity_type == "CFEE":
         pair = crypto_paper_pair(row.get("symbol"), asset_class=row.get("asset_class", "crypto"))
+        if pair is None and row.get("symbol") in (None, "") and row.get("asset_class") in (None, "crypto"):
+            # Alpaca's CFEE type is by definition a crypto fee. Paper reports the
+            # USD leg of a crypto sell fee with no symbol (net_amount < 0, no
+            # qty). That cannot be an equity cost: equity costs post as FEE.
+            # Only a debit (or zero) is accepted; a credit stays a blocker.
+            try:
+                amount = Decimal(_number(row.get("net_amount")))
+            except ActivityImportError:
+                amount = None
+            if amount is not None and amount <= 0 and row.get("qty") in (None, ""):
+                return _segregate_crypto(row, source_id, activity_type, digest, USD_CRYPTO_FEE_PAIR)
         if pair is None:
             return ActivityObservation(source_id, activity_type, "unsupported", digest, None,
                                        ("unattributed_non_equity_fee",))

@@ -72,7 +72,7 @@ class AutoBaselineTests(unittest.TestCase):
     def test_flat_account_with_only_cash_deposit_is_proven_and_persisted(self):
         baseline = self.prove(FlatProvider([cash(1)]))
         self.assertEqual(baseline["opening_lots"], [])
-        self.assertIn("0 positions, 0 open orders and 0 fills", baseline["evidence"])
+        self.assertIn("0 us_equity positions, 0 us_equity open orders and 0 equity fills", baseline["evidence"])
         stored = json.loads(self.path.read_text())
         self.assertEqual(stored["account_id"], ACCOUNT)
         self.assertEqual(stored["environment"], "paper")
@@ -82,10 +82,11 @@ class AutoBaselineTests(unittest.TestCase):
 
     def test_refuses_unless_everything_is_flat(self):
         cases = {"position": FlatProvider([], [eq("DEMO-A", "1")]),
-                 "crypto_position": FlatProvider([], [{"symbol": "BTCUSD", "qty": "0.1", "asset_class": "crypto"}]),
                  "open_order": FlatProvider([], [], [{"id": "order-1"}]),
+                 "equity_open_order": FlatProvider([], [], [{"id": "order-2", "symbol": "DEMO", "asset_class": "us_equity"}]),
                  "equity_fill": FlatProvider([fill(1), fill(2, side="sell")]),
-                 "crypto_fill": FlatProvider([crypto_fill(1), crypto_fill(2, side="sell")]),
+                 "equity_fill_beside_crypto": FlatProvider([crypto_fill(1), fill(2)]),
+                 "unreviewed_crypto_position": FlatProvider([], [{"symbol": "ZZZUSD", "qty": "1", "asset_class": "us_equity"}]),
                  "unsupported_activity": FlatProvider([{"id": "x1", "activity_type": "JNLC",
                                                         "date": "2026-10-02", "net_amount": "5"}]),
                  "positions_error": FlatProvider([], positions_error=RuntimeError("boom"))}
@@ -93,6 +94,17 @@ class AutoBaselineTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNone(self.prove(provider))
                 self.assertFalse(self.path.exists())
+
+    def test_crypto_loop_activity_does_not_block_empty_equity_inventory(self):
+        # 2026-12-08: the crypto loop shares this paper account. Its reviewed,
+        # segregated fills/fees and open crypto positions/orders are not equity.
+        provider = FlatProvider([crypto_fill(1), crypto_fill(2, side="sell")],
+                                [{"symbol": "BTCUSD", "qty": "0.1", "asset_class": "crypto"}],
+                                [{"id": "o-1", "symbol": "BTC/USD", "asset_class": "crypto"}])
+        baseline = self.prove(provider)
+        self.assertIsNotNone(baseline)
+        self.assertEqual(baseline["opening_lots"], [])
+        self.assertIn("2 segregated crypto-loop activities excluded", baseline["evidence"])
 
     def test_disabled_or_explicit_path_never_auto_builds(self):
         self.assertIsNone(self.prove(FlatProvider(), replace(self.config, accounting_baseline_auto=False)))

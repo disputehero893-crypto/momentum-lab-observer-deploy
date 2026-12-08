@@ -195,6 +195,12 @@ class PaperClient:
     def positions(self):
         return self._request("GET", "/v2/positions")
 
+    def stock_asset(self, symbol):
+        """GET one US-equity asset (tradable/status) from the paper host."""
+        if not isinstance(symbol, str) or not SYMBOL.fullmatch(symbol):
+            raise ValueError("Invalid symbol")
+        return self._request("GET", "/v2/assets/" + symbol)
+
     def crypto_assets(self):
         return self._request("GET", "/v2/assets", params={"asset_class": "crypto", "status": "active"})
 
