@@ -99,18 +99,27 @@ def min_rise_from_config(config) -> Decimal:
 def exit_policy_from_config(config):
     """Reviewed crypto exit settings: stop/target fractions and max hold seconds. 0 = legacy."""
     minutes = int(getattr(config, "crypto_max_hold_minutes", 0) or 0)
-    return {"stop_pct": Decimal(str(getattr(config, "crypto_stop_pct", 0) or 0)),
-            "target_pct": Decimal(str(getattr(config, "crypto_target_pct", 0) or 0)),
-            "max_hold_seconds": minutes * 60}
+    policy = {"stop_pct": Decimal(str(getattr(config, "crypto_stop_pct", 0) or 0)),
+              "target_pct": Decimal(str(getattr(config, "crypto_target_pct", 0) or 0)),
+              "max_hold_seconds": minutes * 60}
+    # Execution & Safety Foundation V2 switches; present only when turned off.
+    if getattr(config, "crypto_break_even_exit_enabled", True) is False:
+        policy["break_even_exit"] = False
+    if getattr(config, "crypto_legacy_hard_exit_enabled", True) is False:
+        policy["legacy_hard_exit"] = False
+    return policy
 
 
 def protection_decision(quote, held, *, now, time_and_profit=False, stop_pct=None, target_pct=None,
-                        max_hold_seconds=None):
+                        max_hold_seconds=None, break_even_exit=True, legacy_hard_exit=True):
     """Mark a long at executable bid, with coin fees in its USD basis.
 
     `stop_pct`/`target_pct` (fractions of the entry price) and `max_hold_seconds`
     come from reviewed config; falsy keeps the legacy net stop, net take-profit
-    and 900 s hard exit. A configured max hold also applies outside ranked mode."""
+    and 900 s hard exit. A configured max hold also applies outside ranked mode.
+    `break_even_exit=False` turns off the ranked 300 s time_exit_net_nonnegative
+    exit; `legacy_hard_exit=False` turns off the 900 s fallback used when no max
+    hold is configured (Execution & Safety Foundation V2)."""
     if not held:
         return None
     bid, qty = quote["bid"], held["qty"]
@@ -140,9 +149,11 @@ def protection_decision(quote, held, *, now, time_and_profit=False, stop_pct=Non
     if time_and_profit:
         if not target_pct and net_return >= NET_TAKE_PROFIT:
             return {**info, "reason": "take_profit_net"}
-        if age is not None and age >= (max_hold_seconds or HARD_EXIT_SECONDS):
+        hard_exit = max_hold_seconds or (HARD_EXIT_SECONDS if legacy_hard_exit else None)
+        if hard_exit and age is not None and age >= hard_exit:
             return {**info, "reason": "maximum_hold_exit"}
-        if age is not None and age >= TIMED_EXIT_SECONDS and projected_net_pnl >= TIMED_EXIT_NET_FLOOR:
+        if (break_even_exit and age is not None and age >= TIMED_EXIT_SECONDS
+                and projected_net_pnl >= TIMED_EXIT_NET_FLOOR):
             floor = break_even_exit_price(qty, basis)
             if floor is None or floor > bid:
                 return None

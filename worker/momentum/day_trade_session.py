@@ -30,6 +30,7 @@ from typing import Any, Callable
 from .activities import crypto_paper_pair
 from .alpaca import PaperDisabled, parse_time
 from .day_trade_core import DTBar, REGULAR_CLOSE, REGULAR_OPEN, SessionClock, cents_down, cost_allowance
+from .execution_safety import STOCK_DAILY_LOSS_CUTOFF, stock_daily_loss_cutoff_hit
 from .ledger import paper_session_ledger_valid
 from .models import NY, Decision, plain
 from .small_cap_candle_patterns_iex_v1 import PROFILE_ID, CandleIexV1Params, SmallCapCandlePatternsIexV1
@@ -279,6 +280,7 @@ class DayTradeEquitySession:
         self.engine.positions, self.engine.pending = {}, {}
         self._day, self._applied, self._last_scan, self._pending_scan_event = day, {}, None, None
         self._last_bar, self._loaded = {}, set()
+        self._last_entry_price = {}
         self._tradable = {}
         self._trading_day = False if day.weekday() >= 5 else None
         self._last_calendar_attempt = None
@@ -384,6 +386,23 @@ class DayTradeEquitySession:
         return {"known": known, "orders": orders, "owned": owned, "fills": fills, "open_own": open_own,
                 "all_equity_open": all_equity_open, "errors": sorted(set(errors)), "as_of": now}
 
+    def _exit_fill_detail(self, symbol, qty, price) -> dict:
+        """Telemetry only: actual fill price, entry and MFE/MAE for an exit fill log."""
+        detail = {"fill_price": str(price)}
+        try:
+            summary_fn = getattr(self.engine, "excursion_summary", None)
+            tracker = getattr(self.engine, "excursions", None)
+            row = tracker.get(symbol) if tracker is not None else None
+            if summary_fn is not None and row is not None:
+                pos = (getattr(self.engine, "positions", {}) or {}).get(symbol)
+                entry = pos["entry"] if pos else getattr(self, "_last_entry_price", {}).get(symbol)
+                if entry is not None:
+                    detail["entry_price"] = str(entry)
+                    detail.update(summary_fn(symbol, entry, qty, exit_price=price))
+        except Exception:
+            pass
+        return detail
+
     def _apply_fills(self, evidence) -> None:
         """Feed broker-confirmed fill increments of today's orders into the engine (idempotent)."""
         day_run = self._run_id(self._day)
@@ -411,6 +430,7 @@ class DayTradeEquitySession:
                                                  "expires_at": at})
                     eng.on_entry_filled(sym, step, price, at)
             elif sym in eng.positions:
+                self.__dict__.setdefault("_last_entry_price", {})[sym] = eng.positions[sym]["entry"]
                 eng.on_exit_filled(sym, step, price, at)
             self._applied[client_id] = filled
         # An entry order that ended without filling frees the engine slot.
@@ -702,7 +722,8 @@ class DayTradeEquitySession:
             status["exit_fills"] = [
                 {"client_order_id": client_id, "symbol": order["symbol"], "qty": qty, "price": str(price),
                  "reason": request["intent"].get("reason"), "pattern": request["intent"].get("pattern"),
-                 "filled_at": order.get("filled_at") or order.get("updated_at"), "status": order["status"]}
+                 "filled_at": order.get("filled_at") or order.get("updated_at"), "status": order["status"],
+                 **self._exit_fill_detail(order["symbol"], qty, price)}
                 for client_id, request, order, qty, price in evidence["fills"]
                 if order["side"] == "sell" and order["status"] in TERMINAL and order["status"] != "rejected"
             ]
@@ -876,6 +897,9 @@ class DayTradeEquitySession:
                         action["skipped"] = "entries_not_armed_or_not_reconciled"
                     elif not self.scope.allows(sym):
                         action["skipped"] = "symbol_belongs_to_another_session"
+                    elif stock_daily_loss_cutoff_hit(self.config, session_ledger):
+                        # Execution & Safety Foundation V2: no NEW stock entries today.
+                        action["skipped"] = STOCK_DAILY_LOSS_CUTOFF
                     else:
                         quote = self._quote(sym)
                         if quote is None:

@@ -95,6 +95,13 @@ def _decimal_or_zero(raw, name):
     return value
 
 
+def _default_true(raw, name):
+    """Blank keeps the default (True); otherwise the usual true/false flag."""
+    if raw is None or str(raw).strip() == "":
+        return True
+    return flag(raw, name)
+
+
 def flag(value, name):
     if value is None or value == "":
         return False
@@ -167,6 +174,18 @@ class Config:
     crypto_risk_per_trade_usd: Decimal = Decimal("0")
     # Maximum hold in minutes (cap 1440). 0 keeps the ranked 900-second hard exit.
     crypto_max_hold_minutes: int = 0
+    # Execution & Safety Foundation V2 (paper only). Defaults keep today's
+    # behavior and stay out of the reviewed hash.
+    # Ranked 5-minute break-even exit (time_exit_net_nonnegative). False = off.
+    crypto_break_even_exit_enabled: bool = True
+    # Ranked legacy 900 s hard exit, used only when CRYPTO_MAX_HOLD_MINUTES is 0.
+    crypto_legacy_hard_exit_enabled: bool = True
+    # Stop NEW crypto entries once today's realized net crypto P&L (fees in)
+    # is at or below minus this many USD. 0 = off. Exits are never blocked.
+    crypto_daily_loss_cutoff_usd: Decimal = Decimal("0")
+    # Stop NEW stock entries once today's realized net stock P&L is at or
+    # below minus this many USD. 0 = off. Exits are never blocked.
+    stock_daily_loss_cutoff_usd: Decimal = Decimal("0")
     # Last-trade age for the large-cap stock strategy only. None = inherit
     # StrategyConfig.max_quote_age_seconds (today's behavior). Quotes stay on
     # their own 2 s limit.
@@ -337,6 +356,10 @@ class Config:
             raise ConfigError("CRYPTO_MOMENTUM_MIN_RISE_PCT must be greater than 0 and at most 2")
         if type(self.crypto_stacked_entries_enabled) is not bool:
             raise ConfigError("CRYPTO_STACKED_ENTRIES_ENABLED must be true or false")
+        for name, value in (("CRYPTO_BREAK_EVEN_EXIT_ENABLED", self.crypto_break_even_exit_enabled),
+                            ("CRYPTO_LEGACY_HARD_EXIT_ENABLED", self.crypto_legacy_hard_exit_enabled)):
+            if type(value) is not bool:
+                raise ConfigError(f"{name} must be true or false")
         for name, value, maximum in (
                 ("CRYPTO_MIN_ENTRY_SPACING_MINUTES", self.crypto_min_entry_spacing_minutes, CRYPTO_MINUTES_MAX),
                 ("CRYPTO_STOP_COOLDOWN_MINUTES", self.crypto_stop_cooldown_minutes, CRYPTO_MINUTES_MAX),
@@ -347,7 +370,9 @@ class Config:
                 ("CRYPTO_MAX_SYMBOL_NOTIONAL_USD", self.crypto_max_symbol_notional_usd, Decimal("1000")),
                 ("CRYPTO_STOP_PCT", self.crypto_stop_pct, Decimal("0.1")),
                 ("CRYPTO_TARGET_PCT", self.crypto_target_pct, Decimal("0.25")),
-                ("CRYPTO_RISK_PER_TRADE_USD", self.crypto_risk_per_trade_usd, Decimal("25"))):
+                ("CRYPTO_RISK_PER_TRADE_USD", self.crypto_risk_per_trade_usd, Decimal("25")),
+                ("CRYPTO_DAILY_LOSS_CUTOFF_USD", self.crypto_daily_loss_cutoff_usd, Decimal("500")),
+                ("STOCK_DAILY_LOSS_CUTOFF_USD", self.stock_daily_loss_cutoff_usd, Decimal("500"))):
             if (not isinstance(value, Decimal) or not value.is_finite()
                     or not 0 <= value <= maximum):
                 raise ConfigError(f"{name} must be 0 (off) or greater than 0 and at most {maximum}")
@@ -455,6 +480,14 @@ class Config:
                                                            "CRYPTO_RISK_PER_TRADE_USD"),
                 crypto_max_hold_minutes=_minutes(env.get("CRYPTO_MAX_HOLD_MINUTES"), "CRYPTO_MAX_HOLD_MINUTES",
                                                  CRYPTO_MAX_HOLD_MAX_MINUTES),
+                crypto_break_even_exit_enabled=_default_true(env.get("CRYPTO_BREAK_EVEN_EXIT_ENABLED"),
+                                                             "CRYPTO_BREAK_EVEN_EXIT_ENABLED"),
+                crypto_legacy_hard_exit_enabled=_default_true(env.get("CRYPTO_LEGACY_HARD_EXIT_ENABLED"),
+                                                              "CRYPTO_LEGACY_HARD_EXIT_ENABLED"),
+                crypto_daily_loss_cutoff_usd=_decimal_or_zero(env.get("CRYPTO_DAILY_LOSS_CUTOFF_USD"),
+                                                              "CRYPTO_DAILY_LOSS_CUTOFF_USD"),
+                stock_daily_loss_cutoff_usd=_decimal_or_zero(env.get("STOCK_DAILY_LOSS_CUTOFF_USD"),
+                                                             "STOCK_DAILY_LOSS_CUTOFF_USD"),
                 stock_max_trade_age_seconds=_optional_float(env.get("STOCK_MAX_TRADE_AGE_SECONDS")),
                 stock_quote_fallback_mode=(env.get("STOCK_QUOTE_FALLBACK_MODE") or "off").strip().lower(),
                 large_cap_entries_enabled=(True if env.get("LARGE_CAP_ENTRIES_ENABLED") in (None, "") else
@@ -577,6 +610,19 @@ class Config:
                   "CRYPTO_MAX_HOLD_MINUTES": 0}
         return None if policy == legacy else policy
 
+    def execution_safety_policy(self):
+        """Non-default Execution & Safety Foundation V2 keys, or None."""
+        policy = {}
+        if not self.crypto_break_even_exit_enabled:
+            policy["crypto_break_even_exit_enabled"] = False
+        if not self.crypto_legacy_hard_exit_enabled:
+            policy["crypto_legacy_hard_exit_enabled"] = False
+        if self.crypto_daily_loss_cutoff_usd:
+            policy["crypto_daily_loss_cutoff_usd"] = format(self.crypto_daily_loss_cutoff_usd.normalize(), "f")
+        if self.stock_daily_loss_cutoff_usd:
+            policy["stock_daily_loss_cutoff_usd"] = format(self.stock_daily_loss_cutoff_usd.normalize(), "f")
+        return policy or None
+
     def review_hash(self):
         from .risk import RiskConfig
         strategy = _strategy(self.strategy_overrides)
@@ -663,6 +709,11 @@ class Config:
         if self.stock_max_trade_age_seconds is not None:
             settings["stock_max_trade_age_seconds"] = str(
                 Decimal(str(self.stock_max_trade_age_seconds)).normalize())
+        # Execution & Safety Foundation V2. Absent while every key is at its
+        # default so existing reviewed hashes are unchanged.
+        safety = self.execution_safety_policy()
+        if safety is not None:
+            settings["execution_safety_v2"] = safety
         # Absent at default so existing reviewed hashes are unchanged.
         if self.paper_practice_mode != "off":
             settings["paper_practice_mode"] = self.paper_practice_mode
@@ -692,6 +743,7 @@ class Config:
             "crypto_max_quote_age_seconds": self.crypto_max_quote_age_seconds,
             "crypto_momentum_min_rise_pct": self.crypto_momentum_min_rise_pct,
             "crypto_entry_exit_policy": self.crypto_entry_exit_policy(),
+            "execution_safety_policy": self.execution_safety_policy(),
             "stock_max_trade_age_seconds": self.stock_max_trade_age_seconds,
             "stock_quote_fallback_mode": self.stock_quote_fallback_mode,
             "large_cap_entries_enabled": self.large_cap_entries_enabled,

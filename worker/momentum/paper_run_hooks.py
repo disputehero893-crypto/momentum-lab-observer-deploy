@@ -201,13 +201,23 @@ def _crypto_event_payload(decision):
     return payload
 
 
+CRYPTO_FILL_DETAIL_KEYS = ("fee_usd", "buy_fee_qty", "buy_fee_usd", "sell_fee_usd", "fee_source", "net_qty",
+                           "allocated_cost_basis_usd", "broker_order_id", "filled_at", "order_status",
+                           "mfe_bid", "mae_bid", "mfe_pct", "mae_pct", "mfe_usd", "mae_usd",
+                           "excursion_tracked_since")
+
+
 def _record_crypto_fill(logger, order_id, decision, at):
     action = decision["action"]
     trade = _crypto_event_payload(decision)
     trade.update(side=action, pattern=trade["reason"])
-    for key in ("qty", "price", "stop_price", "entry_price", "pnl", "client_order_id"):
+    for key in ("qty", "price", "stop_price", "entry_price", "pnl", "client_order_id",
+                # Execution & Safety Foundation V2: actual fill and fee per fill, MFE/MAE per trade.
+                *CRYPTO_FILL_DETAIL_KEYS):
         if decision.get(key) is not None:
             trade[key] = decision[key]
+    if decision.get("price") is not None:
+        trade["fill_price"] = decision["price"]
     key = "crypto:" + order_id
     logger.log_trade_event("signal", payload=trade, event_key="signal:" + key, occurred_at=at)
     kind = "entry" if action == "buy" else "exit"
