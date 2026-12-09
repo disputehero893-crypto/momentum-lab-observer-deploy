@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 
-from .crypto_costs import (HARD_EXIT_SECONDS, NET_STOP_LOSS, NET_TAKE_PROFIT, QTY_STEP,
+from .crypto_costs import (CRYPTO_PRICE_STEP, HARD_EXIT_SECONDS, NET_STOP_LOSS, NET_TAKE_PROFIT, QTY_STEP,
                            TIMED_EXIT_NET_FLOOR, TIMED_EXIT_SECONDS, break_even_exit_price,
                            exit_net_pnl, net_sale_proceeds,
                            net_stop_bid, planned_unit_loss, position_cost, position_stop_bid,
@@ -28,7 +28,7 @@ STOP_FRACTION = NET_STOP_LOSS
 # Same open-position cap as the shared paper risk screen.
 MAX_OPEN_POSITIONS = 3
 PROTECTIVE_REASONS = {"stop_hit", "take_profit", "time_exit", "take_profit_net",
-                      "maximum_hold_exit", "time_exit_net_nonnegative"}
+                      "maximum_hold_exit", "time_exit_net_nonnegative", "trailing_stop"}
 
 
 def _decimal(value):
@@ -102,6 +102,14 @@ def exit_policy_from_config(config):
     policy = {"stop_pct": Decimal(str(getattr(config, "crypto_stop_pct", 0) or 0)),
               "target_pct": Decimal(str(getattr(config, "crypto_target_pct", 0) or 0)),
               "max_hold_seconds": minutes * 60}
+    # Crypto Confirmed Breakout V2 exits; present only when configured.
+    activate = Decimal(str(getattr(config, "crypto_trail_activate_pct", 0) or 0))
+    trail = Decimal(str(getattr(config, "crypto_trail_pct", 0) or 0))
+    if activate and trail:
+        policy["trail_activate_pct"], policy["trail_pct"] = activate, trail
+    band = Decimal(str(getattr(config, "crypto_exit_limit_band_pct", 0) or 0))
+    if band:
+        policy["exit_band_pct"] = band
     # Execution & Safety Foundation V2 switches; present only when turned off.
     if getattr(config, "crypto_break_even_exit_enabled", True) is False:
         policy["break_even_exit"] = False
@@ -111,7 +119,8 @@ def exit_policy_from_config(config):
 
 
 def protection_decision(quote, held, *, now, time_and_profit=False, stop_pct=None, target_pct=None,
-                        max_hold_seconds=None, break_even_exit=True, legacy_hard_exit=True):
+                        max_hold_seconds=None, break_even_exit=True, legacy_hard_exit=True,
+                        trail_activate_pct=None, trail_pct=None, trail_high=None, exit_band_pct=None):
     """Mark a long at executable bid, with coin fees in its USD basis.
 
     `stop_pct`/`target_pct` (fractions of the entry price) and `max_hold_seconds`
@@ -119,7 +128,13 @@ def protection_decision(quote, held, *, now, time_and_profit=False, stop_pct=Non
     and 900 s hard exit. A configured max hold also applies outside ranked mode.
     `break_even_exit=False` turns off the ranked 300 s time_exit_net_nonnegative
     exit; `legacy_hard_exit=False` turns off the 900 s fallback used when no max
-    hold is configured (Execution & Safety Foundation V2)."""
+    hold is configured (Execution & Safety Foundation V2).
+    Crypto Confirmed Breakout V2: once `trail_high` (highest bid since entry)
+    reaches entry x (1 + trail_activate_pct), a bid at or below
+    trail_high x (1 - trail_pct) exits as "trailing_stop" (never lowered,
+    because trail_high only rises). `exit_band_pct` sends protective exits as
+    a marketable limit IOC that far under the bid; any remainder is retried
+    at market by the loop."""
     if not held:
         return None
     bid, qty = quote["bid"], held["qty"]
@@ -140,8 +155,22 @@ def protection_decision(quote, held, *, now, time_and_profit=False, stop_pct=Non
         "order": {"symbol": quote["pair"], "side": "sell", "type": "market", "time_in_force": "ioc",
                   "qty": format(qty, "f"), "price": format(bid, "f"), "protective": True},
     }
+    if exit_band_pct:
+        limit = (bid * (1 - Decimal(str(exit_band_pct))) / CRYPTO_PRICE_STEP).to_integral_value(
+            rounding=ROUND_DOWN) * CRYPTO_PRICE_STEP
+        info["order"] = {"symbol": quote["pair"], "side": "sell", "type": "limit", "time_in_force": "ioc",
+                         "qty": format(qty, "f"), "limit_price": format(limit, "f"), "price": format(bid, "f"),
+                         "protective": True}
     if bid <= position_stop_bid(held, stop_pct):
         return {**info, "reason": "stop_hit"}
+    if trail_activate_pct and trail_pct and trail_high is not None:
+        high = max(Decimal(str(trail_high)), bid)
+        entry = Decimal(str(held["entry"]))
+        if high >= entry * (1 + Decimal(str(trail_activate_pct))):
+            trail_stop = high * (1 - Decimal(str(trail_pct)))
+            info["trail_stop"] = format(trail_stop, "f")
+            if bid <= trail_stop:
+                return {**info, "reason": "trailing_stop"}
     if target_pct and bid >= price_target_bid(held["entry"], target_pct):
         return {**info, "reason": "take_profit"}
     if max_hold_seconds and not time_and_profit and age is not None and age >= max_hold_seconds:

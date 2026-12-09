@@ -44,6 +44,7 @@ _PUBLIC_ORDER_KEYS = (
     "filled_at", "submitted_at", "updated_at",
 )
 _LOOKUP_PATH = ORDER_PATH + ":by_client_order_id?client_order_id="
+_ORDER_ID = re.compile(r"[A-Za-z0-9-]{1,80}")
 _ASSET_READ = re.compile(r"/v2/(?:positions|assets)/[A-Z0-9]{1,32}USD\Z")
 
 
@@ -237,6 +238,12 @@ class CryptoPaperClient:
     def _http(self, method, url, headers, payload):
         if method == "POST":
             assert_paper_crypto_order_url(url)
+        elif method == "DELETE":
+            # Only a single paper order cancel: https://paper-api.alpaca.markets/v2/orders/<uuid>.
+            if not (url.startswith(PAPER_ORIGIN + ORDER_PATH + "/")
+                    and _ORDER_ID.fullmatch(url[len(PAPER_ORIGIN + ORDER_PATH + "/"):])
+                    and paper_order_url() == PAPER_ORIGIN + ORDER_PATH):
+                raise CryptoPaperHostError("crypto_order_host_refused")
         elif method == "GET":
             base = paper_order_url().removesuffix(ORDER_PATH)
             origin = base + _LOOKUP_PATH
@@ -278,6 +285,30 @@ class CryptoPaperClient:
         if not isinstance(response, dict):
             raise CryptoPaperError(failure, outcome="uncertain")
         return _public_order(response)
+
+    def cancel_order(self, order_id):
+        """Cancel one resting paper crypto order by broker id (paper host only).
+
+        Returns "requested" when Alpaca accepted the cancel, or "not_cancelable"
+        (HTTP 404/422: already filled, canceled or unknown). Either way the
+        caller must re-read the order by client id before trusting any state."""
+        self._execution_ready()
+        if not isinstance(order_id, str) or not _ORDER_ID.fullmatch(order_id):
+            raise CryptoPaperError("invalid_broker_order_id")
+        url = PAPER_ORIGIN + ORDER_PATH + "/" + order_id
+        try:
+            self._transport("DELETE", url, self._headers(), None)
+        except HTTPError as exc:
+            detail = _broker_error_detail(exc)
+            if exc.code in {404, 422}:
+                return "not_cancelable"
+            raise CryptoPaperError("crypto_order_cancel_failed", detail=detail, outcome="uncertain") from None
+        except CryptoPaperError:
+            raise
+        except (URLError, TimeoutError, OSError, ValueError, TypeError, RuntimeError) as exc:
+            raise CryptoPaperError("crypto_order_cancel_failed", detail={"error_class": type(exc).__name__},
+                                   outcome="uncertain") from None
+        return "requested"
 
     def lookup_order(self, client_id):
         """Read one order for reconciliation through the exact paper endpoint."""
