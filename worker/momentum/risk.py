@@ -43,6 +43,11 @@ class RiskConfig:
 
     @classmethod
     def for_stock_strategy(cls, strategy, overrides):
+        if getattr(strategy, "is_momentum_v2", False):
+            # Stocks Liquid Momentum V2: $8 max stop risk, $1,000 max position.
+            return cls(**{"max_spread": strategy.max_spread, "max_spread_bps": strategy.max_spread_bps,
+                          "per_trade_risk": strategy.max_stop_risk_usd,
+                          "max_notional": strategy.max_position_notional_usd, **overrides})
         if strategy.profile == PROFILE_LIQUID_IEX_V2:
             return cls(**{"max_spread": strategy.max_spread, "max_spread_bps": strategy.max_spread_bps,
                           **overrides})

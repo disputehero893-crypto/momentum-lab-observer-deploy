@@ -91,6 +91,12 @@ class PaperSession:
             prior = self.journal.latest("paper_risk_state", "paper-state")
             if prior:
                 self.risk.restore_state(prior["payload"]["state"])
+            self._trail_highs = {}
+            if self.strategy.is_momentum_v2:
+                for event in self.journal.events(event_type="paper_trail_high"):
+                    payload = event.get("payload") or {}
+                    if payload.get("setup_id") and payload.get("high") is not None:
+                        self._trail_highs[payload["setup_id"]] = Decimal(str(payload["high"]))
             self._owner = True
         except Exception:
             self.lease.__exit__()
@@ -304,9 +310,54 @@ class PaperSession:
                 "account_received_at": account_received_at.isoformat(), "evidence_collected_at": self.clock().isoformat(),
                 "errors": sorted(set(errors)), "reconciled": not errors}
 
+    def _with_trail_high(self, position, snapshot, run_id):
+        """Momentum V2: highest fresh bid since entry, persisted so a restart never lowers it."""
+        from .models import Quote
+        key = position.get("setup_id")
+        highs = getattr(self, "_trail_highs", None)
+        if highs is None:
+            highs = self._trail_highs = {}
+        high = highs.get(key)
+        try:
+            quote = Quote.from_dict(snapshot.get("quote") or {}, snapshot.get("feed"))
+            quote.check_time(parse_time(snapshot.get("now")), self.strategy.max_quote_age_seconds)
+            bid = quote.bid
+        except Exception:
+            bid = None
+        if bid is not None and (high is None or bid > high):
+            high = bid
+            highs[key] = high
+            try:
+                self.journal.append(run_id, "paper_trail_high",
+                                    {"setup_id": key, "symbol": position.get("symbol"), "high": str(high),
+                                     "mode": "paper"},
+                                    key=f"paper-trail-high:{key}:{high}", timestamp=self.clock().isoformat())
+            except Exception:
+                pass   # the in-memory high still applies this process
+        return {**position, "trail_high": str(high)} if high is not None else position
+
+    def _momentum_entry_block(self, symbol, day, evidence):
+        """Momentum V2 daily caps: 3 entries a day, 1 per symbol (filled or unresolved buys)."""
+        from .stock_momentum_v2 import entry_limit_reason
+        requests = []
+        for event in self.journal.events(event_type="paper_order_requested"):
+            payload = event.get("payload") or {}
+            client_id = payload.get("client_order_id")
+            order = (evidence.get("orders") or {}).get(client_id)
+            if order is not None:
+                if order.get("status") in TERMINAL and whole(order.get("filled_qty") or 0) == 0:
+                    continue   # an IOC that never filled is not an entry
+            elif (self.journal.event_by_key("paper_order_rejected:" + str(client_id))
+                  or self.journal.event_by_key("not-sent:" + str(client_id))):
+                continue
+            requests.append(payload)
+        return entry_limit_reason(self.strategy, symbol, day, requests)
+
     def _foreign_filters(self):
-        from .day_trade_session import day_trade_claims, foreign_filter
-        return foreign_filter(self.config.watchlist, day_trade_claims(self.journal))
+        from .day_trade_session import day_trade_claims, foreign_filter, latest_equity_buyer
+        shared = getattr(self.config, "shared_stock_symbols", frozenset())
+        return foreign_filter(self.config.watchlist, day_trade_claims(self.journal), shared,
+                              lambda symbol: latest_equity_buyer(self.journal, symbol))
 
     def _screen_equity_entry(self, intent, snapshot, evidence, account):
         """Run PR #8's check_paper_intent on one stock entry before submit.
@@ -514,6 +565,12 @@ class PaperSession:
 
             def submit_entry(checked, snapshot, extra=None):
                 action = {"kind": "paper_entry_intent", "intent": checked.intent, "submitted": False, "filled_qty": 0}
+                if self.strategy.is_momentum_v2:
+                    block = self._momentum_entry_block(checked.intent["symbol"], day, evidence)
+                    if block:
+                        action.update(kind="entry_candidate_rejected_by_limits", reasons=[block])
+                        actions.append(action)
+                        return action
                 if extra:
                     action.update(extra)
                     if self.exploration and extra.get("source"):
@@ -557,6 +614,8 @@ class PaperSession:
                                           halt_new_entries=not allow_entries or bool(control.get("enabled") and not control.get("flatten_requested")))
                 checkpoint("decision-"+symbol)
                 position = next((p for p in evidence["positions"] if p["symbol"] == symbol), None)
+                if position and self.strategy.is_momentum_v2:
+                    position = self._with_trail_high(position, snapshot, run_id)
                 signal = self._ai_signal(ai, symbol)
                 force_exit = checked.reasons[0] if checked.metrics.get("flatten_required") else None
                 if force_exit is None and stock_clock and stock_clock.must_flatten(now):

@@ -486,6 +486,10 @@ class PaperClient:
         payload = {"symbol": symbol, "qty": str(int(qty)), "side": intent["side"], "type": "limit",
                    "time_in_force": "day", "limit_price": decimal_string(price),
                    "extended_hours": True if scope is None else False, "client_order_id": client_id}
+        if (scope is None and intent["side"] == "buy" and getattr(strategy, "is_momentum_v2", False)
+                and intent.get("time_in_force") == "ioc"):
+            # Stocks Liquid Momentum V2: marketable limit IOC, regular session only.
+            payload["time_in_force"], payload["extended_hours"] = "ioc", False
         ev = (scope.event_prefix if scope is not None else "paper") + "_order_"
         key = "paper-request:" + client_id
         prior = journal.event_by_key(key)

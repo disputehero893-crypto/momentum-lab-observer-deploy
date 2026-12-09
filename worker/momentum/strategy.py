@@ -19,7 +19,16 @@ from .models import (Bar, Decision, InputError, NY, Quote, config_fingerprint,
                      integer_value, plain, positive_decimal, session_date, timestamp)
 from .presets import (LIQUID_IEX_UNIVERSE, LIQUID_IEX_V2_DEFAULTS, PRESET_LIQUID_IEX, PRESET_LIQUID_IEX_V1,
                       PRESET_LIQUID_IEX_V2, PRESET_SMALL_CAP_CATALYST,
-                      PROFILE_LIQUID_IEX, SYNTHETIC_FEEDS, PresetSpec, get_preset)
+                      PROFILE_LIQUID_IEX, PROFILE_LIQUID_MOMENTUM_V2, SYNTHETIC_FEEDS, PresetSpec, get_preset)
+
+# Stocks Liquid Momentum V2 fields. None everywhere else, and left out of
+# config_id while None, so existing presets keep their reviewed fingerprints.
+MOMENTUM_DECIMAL_FIELDS = ("stop_pct", "target_pct", "trail_activate_pct", "trail_pct", "entry_chase_pct",
+                           "breakout_pct", "volume_multiple", "max_bar_atr_multiple", "min_close_position",
+                           "max_stop_risk_usd", "max_position_notional_usd")
+MOMENTUM_INT_FIELDS = ("breakout_lookback_bars", "volume_lookback_bars", "max_entries_per_day",
+                       "max_entries_per_symbol_per_day")
+OPTIONAL_FIELDS = ("entry_end_et",) + MOMENTUM_DECIMAL_FIELDS + MOMENTUM_INT_FIELDS
 
 _SYMBOL = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}$")
 
@@ -70,10 +79,38 @@ class StrategyConfig:
     require_strict_rising: bool = False
     require_target_within_impulse_peak: bool = False
     impulse_vol_vs_same_clock_median: Decimal | None = Decimal("1.2")
+    # --- Stocks Liquid Momentum V2 (None = not used; absent from config_id) ---
+    entry_end_et: str | None = None
+    stop_pct: Decimal | None = None
+    target_pct: Decimal | None = None
+    trail_activate_pct: Decimal | None = None
+    trail_pct: Decimal | None = None
+    entry_chase_pct: Decimal | None = None
+    breakout_lookback_bars: int | None = None
+    breakout_pct: Decimal | None = None
+    volume_multiple: Decimal | None = None
+    volume_lookback_bars: int | None = None
+    max_bar_atr_multiple: Decimal | None = None
+    min_close_position: Decimal | None = None
+    max_entries_per_day: int | None = None
+    max_entries_per_symbol_per_day: int | None = None
+    max_stop_risk_usd: Decimal | None = None
+    max_position_notional_usd: Decimal | None = None
+
+    @property
+    def is_momentum_v2(self) -> bool:
+        return self.profile == PROFILE_LIQUID_MOMENTUM_V2
+
+    @property
+    def entry_end(self) -> str:
+        return self.entry_end_et or self.trade_end_et
 
     @property
     def config_id(self) -> str:
         settings = asdict(self)
+        for name in OPTIONAL_FIELDS:
+            if settings.get(name) is None:
+                settings.pop(name)
         if not self.paper_exploration_enabled:
             settings.pop("paper_exploration_enabled")
         return sha256(json.dumps(plain(settings), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -157,6 +194,35 @@ class StrategyConfig:
             raise ValueError("Invalid trading window") from None
         if begin.tzinfo or end.tzinfo or not time(4) <= begin < end <= time(16):
             raise ValueError("Invalid trading window")
+        if self.entry_end_et is not None:
+            try:
+                entry_end = time.fromisoformat(self.entry_end_et)
+            except (TypeError, ValueError):
+                raise ValueError("Invalid entry window") from None
+            if entry_end.tzinfo or not begin < entry_end <= end:
+                raise ValueError("Invalid entry window")
+        momentum_values = [getattr(self, name) for name in MOMENTUM_DECIMAL_FIELDS + MOMENTUM_INT_FIELDS]
+        if not self.is_momentum_v2:
+            if any(value is not None for value in momentum_values):
+                raise ValueError("Momentum V2 settings require the liquid_momentum_iex_v2 preset")
+            return
+        if any(value is None for value in momentum_values):
+            raise ValueError("liquid_momentum_iex_v2 requires every momentum setting")
+        for name in MOMENTUM_DECIMAL_FIELDS:
+            object.__setattr__(self, name, positive_decimal(getattr(self, name), name))
+        for name in MOMENTUM_INT_FIELDS:
+            object.__setattr__(self, name, integer_value(getattr(self, name), name, minimum=1))
+        for name in ("stop_pct", "target_pct", "trail_activate_pct", "trail_pct", "entry_chase_pct", "breakout_pct"):
+            if getattr(self, name) >= Decimal("0.1"):
+                raise ValueError(f"{name} must be a fraction below 0.10")
+        if self.min_close_position > 1:
+            raise ValueError("min_close_position must be <= 1")
+        if self.target_pct < 2 * self.stop_pct:
+            raise ValueError("Momentum V2 target must be at least 2R")
+        if self.max_entries_per_symbol_per_day > self.max_entries_per_day:
+            raise ValueError("Per-symbol entries cannot exceed daily entries")
+        if self.max_position_notional_usd > 1000 or self.max_stop_risk_usd > 25:
+            raise ValueError("Momentum V2 paper caps are at most $1,000 notional and $25 stop risk")
 
 
 def load_strategy(overrides: Mapping[str, Any] | None = None) -> StrategyConfig:
@@ -336,6 +402,11 @@ def _evaluate_setup(snapshot: Mapping[str, Any], cfg: StrategyConfig,
             return Decision.reject("symbol_not_in_preset_universe", metrics={"symbol": symbol, "preset": cfg.preset})
         if spec.required_feed == "iex" and feed != "iex":
             return Decision.reject("liquid_preset_requires_iex", metrics={"feed": feed})
+        if cfg.is_momentum_v2:
+            from .stock_momentum_v2 import evaluate_momentum_setup
+            return evaluate_momentum_setup(snapshot, cfg, now, symbol, feed, quote,
+                                           rvol_fn=lambda: compute_rvol(snapshot.get("rvol", {}), now, feed,
+                                                                        cfg.rvol_sessions))
         if spec.required_feed == "sip" and feed != "sip" and feed not in SYNTHETIC_FEEDS:
             return Decision.reject("small_cap_requires_sip_feed", metrics={"feed": feed, "required_feed": "sip"})
         local = now.astimezone(NY)
@@ -593,7 +664,10 @@ def _evaluate_exit(position: Mapping[str, Any], snapshot: Mapping[str, Any],
         if force_reason is not None and (not isinstance(force_reason, str) or not force_reason.strip()):
             return Decision.reject("invalid_force_reason")
         reason = force_reason
-        if reason is None:
+        if reason is None and cfg.is_momentum_v2:
+            from .stock_momentum_v2 import momentum_exit_reason
+            reason = momentum_exit_reason(position, cfg, now, quote, entry, stop, target, opened)
+        elif reason is None:
             if quote.bid <= stop:
                 reason = "stop_reached"
             elif quote.bid >= target:
