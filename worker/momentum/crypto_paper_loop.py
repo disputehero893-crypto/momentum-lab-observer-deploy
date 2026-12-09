@@ -81,6 +81,10 @@ class CryptoPaperLoop:
         self.last_fill = None
         # MFE/MAE per held position (Execution & Safety Foundation V2), logged on exit.
         self.excursions = ExcursionTracker()
+        # Crypto Confirmed Breakout V2 state.
+        self.bar_source = None
+        self._breakout_attempts = {}
+        self._trail_highs = {}
         self._load_book()
 
     @property
@@ -95,6 +99,10 @@ class CryptoPaperLoop:
     @property
     def ranked(self):
         return getattr(self.config, "crypto_ranked", False)
+
+    @property
+    def breakout_v2(self):
+        return getattr(self.config, "crypto_strategy", "momentum_v1") == "confirmed_breakout_v2"
 
     @property
     def catalog_entries(self):
@@ -174,6 +182,14 @@ class CryptoPaperLoop:
                     self.positions[pair]["dust"] = True
             else:
                 self.positions.pop(pair, None)
+        for event in self.journal.events(event_type="crypto_paper_trail_high"):
+            payload = event.get("payload") or {}
+            try:
+                key, high = (payload["pair"], payload["opened_at"]), Decimal(str(payload["high"]))
+            except (KeyError, ArithmeticError, TypeError, ValueError):
+                continue
+            if high > self._trail_highs.get(key, Decimal(0)):
+                self._trail_highs[key] = high
         for event in self.journal.events(run_id=RUN_ID, event_type="crypto_paper_order_requested"):
             payload = event["payload"]
             order = payload.get("request") or {}
@@ -234,6 +250,18 @@ class CryptoPaperLoop:
         config = self.config
         if crypto_daily_loss_cutoff_hit(config, self._risk_pnl()):
             return CRYPTO_DAILY_LOSS_CUTOFF
+        windows = getattr(config, "crypto_entry_windows_ct", "") or ""
+        if windows:
+            from .crypto_breakout_v2 import in_entry_window, parse_windows
+            if not in_entry_window(now, parse_windows(windows)):
+                return "crypto_outside_entry_window"
+        max_open = int(getattr(config, "crypto_max_open_positions", 0) or 0)
+        if max_open:
+            busy = {held_pair for held_pair, held_row in self.positions.items() if not held_row.get("dust")}
+            busy.update(row.get("symbol") for row in self.pending.values()
+                        if row.get("side") == "buy" and not row.get("rejected"))
+            if len(busy) >= max_open:
+                return "crypto_max_open_positions"
         if not getattr(config, "crypto_stacked_entries_enabled", False):
             held = self.positions.get(pair)
             if (held is not None and not held.get("dust")) or any(
@@ -433,6 +461,8 @@ class CryptoPaperLoop:
         if context.get("entry_quote_at"):
             self._last_entry_quote[quote["pair"]] = context["entry_quote_at"]
         pending.update(result["request"])
+        if isinstance(result.get("order"), dict) and result["order"].get("id"):
+            pending["broker_order_id"] = result["order"]["id"]
         self.pending[client_id] = pending
         return self._settle(pending, result["order"])
 
@@ -578,7 +608,7 @@ class CryptoPaperLoop:
             sell_fee_usd = filled * price - proceeds
             pnl = exit_net_pnl(filled, price, allocated_basis)
             exit_due = reason if qty and filled > 0 else None
-        retry_after = self._now() + _RETRY_DELAY if filled == 0 else None
+        retry_after = self._now() + _RETRY_DELAY if filled == 0 and not pending.get("passive_entry") else None
         fill = None
         if filled:
             fill = {"pair": pair, "action": side, "side": side, "reason": reason, "rule": row["rule"],
@@ -681,8 +711,114 @@ class CryptoPaperLoop:
             retry = self._exit_retry(quote, held, risk_cfg)
             if retry is not None:
                 return retry
-        return protection_decision(quote, held, now=now, time_and_profit=self.ranked,
-                                   **exit_policy_from_config(self.config))
+        policy = exit_policy_from_config(self.config)
+        if policy.get("trail_activate_pct"):
+            policy["trail_high"] = self._trail_high(quote["pair"], held, policy)
+        return protection_decision(quote, held, now=now, time_and_profit=self.ranked, **policy)
+
+    def _trail_high(self, pair, held, policy):
+        """Highest bid since entry, persisted once trailing is active so a restart never lowers it."""
+        row = self.excursions.get(pair)
+        key = (pair, held.get("opened_at"))
+        candidates = [value for value in (row["high"] if row else None, self._trail_highs.get(key))
+                      if value is not None]
+        if not candidates:
+            return None
+        high = max(candidates)
+        try:
+            active = high >= Decimal(str(held["entry"])) * (1 + policy["trail_activate_pct"])
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            active = False
+        if active and high > self._trail_highs.get(key, Decimal(0)):
+            self._trail_highs[key] = high
+            if self.journal is not None and held.get("opened_at"):
+                event_key = "crypto-trail:" + pair + ":" + str(held["opened_at"]) + ":" + _money(high)
+                if self.journal.event_by_key(event_key) is None:
+                    self.journal.append(RUN_ID, "crypto_paper_trail_high", {
+                        "pair": pair, "opened_at": held["opened_at"], "high": _money(high),
+                    }, key=event_key, timestamp=self._now().isoformat())
+        return high
+
+    def _expire_passive_entries(self, now):
+        """Crypto Confirmed Breakout V2: cancel a resting bid entry after 20 s (paper host only).
+
+        The order is re-read by client id first; the cancel is never assumed to
+        have worked. _reconcile_pending settles whatever the broker reports
+        (canceled, partially filled or filled), so a fill is never orphaned."""
+        from .crypto_breakout_v2 import PARAMS
+        for client_id, row in list(self.pending.items()):
+            if row.get("side") != "buy" or not row.get("passive_entry") or row.get("rejected"):
+                continue
+            try:
+                placed = datetime.fromisoformat(str(row["placed_at"]).replace("Z", "+00:00"))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (now - placed).total_seconds() < PARAMS.entry_cancel_after_seconds:
+                continue
+            last = row.get("cancel_requested_at")
+            if last is not None and (now - last).total_seconds() < 30:
+                continue
+            try:
+                order = self.client.lookup_order(client_id)
+            except CryptoPaperError:
+                continue
+            if order is None:
+                continue
+            row["check_after"] = now
+            if order.get("status") in _TERMINAL:
+                continue
+            try:
+                outcome = self.client.cancel_order(str(order.get("id") or row.get("broker_order_id") or ""))
+            except CryptoPaperError:
+                continue
+            row["cancel_requested_at"] = now
+            if self.journal is not None:
+                key = "crypto-paper-entry-cancel:" + client_id + ":" + now.isoformat()
+                self.journal.append(RUN_ID, "crypto_paper_entry_cancel_requested", {
+                    "client_order_id": client_id, "outcome": outcome, "reason": "passive_entry_timeout",
+                }, key=key, timestamp=now.isoformat())
+
+    def _breakout_decision(self, quote, now):
+        """Crypto Confirmed Breakout V2 entry: a passive limit buy at the best bid, or a hold."""
+        from .crypto_breakout_v2 import PARAMS, RULE_NAME as BREAKOUT_RULE, CryptoBarSource, breakout_signal, spread_pct
+        pair = quote["pair"]
+
+        def hold(reason, **extra):
+            return {"rule": BREAKOUT_RULE, "pair": pair, "action": "hold", "reason": reason, "order": None, **extra}
+
+        max_age = Decimal(str(getattr(self.config, "crypto_max_quote_age_seconds", 2) or 2))
+        if quote["age_ms"] > max_age * 1000:
+            return hold("stale_quote")
+        spread = spread_pct(quote["bid"], quote["ask"])
+        if spread is None or spread > PARAMS.max_spread_pct:
+            return hold("spread_too_wide")
+        if self.bar_source is None:
+            self.bar_source = CryptoBarSource(self.config, clock=self._now)
+        bars = self.bar_source.bars(pair, now)
+        if not bars:
+            return hold("crypto_bars_unavailable")
+        signal = breakout_signal(bars[-(PARAMS.bars_needed + 10):])
+        if not signal["ok"]:
+            return hold(signal["reason"])
+        key = (pair, signal["bar_t"])
+        attempts = self._breakout_attempts.get(key, 0)
+        if attempts > PARAMS.entry_reprices:
+            return hold("crypto_breakout_entry_attempts_exhausted")
+        self._breakout_attempts = {k: v for k, v in self._breakout_attempts.items() if k[1] >= signal["bar_t"]}
+        self._breakout_attempts[key] = attempts + 1
+        bid = quote["bid"]
+        notional = Decimal(str(getattr(self.config, "crypto_max_symbol_notional_usd", 0) or 0)) or Decimal("500")
+        qty = round_qty_down(notional / bid)
+        stop_pct = Decimal(str(getattr(self.config, "crypto_stop_pct", 0) or 0))
+        stop = round_qty_down(price_stop_bid(bid, stop_pct) if stop_pct else net_stop_bid(bid))
+        metrics = {k: v for k, v in signal.items() if k not in {"ok", "reason"}}
+        return {"rule": BREAKOUT_RULE, "pair": pair, "action": "buy", "reason": "confirmed_breakout",
+                "order": {"symbol": pair, "side": "buy", "type": "limit", "time_in_force": "gtc",
+                          "qty": _money(qty), "limit_price": _money(bid), "stop_price": _money(stop),
+                          "protective": False, "anchor": signal["bar_t"] + "|" + str(attempts)},
+                "fill_context": {"passive_entry": True, "placed_at": now.isoformat(),
+                                 "breakout_bar_t": signal["bar_t"], "entry_attempt": attempts + 1,
+                                 "signal": metrics}}
 
     @staticmethod
     def _error_decision(pair, side, exc):
@@ -719,6 +855,8 @@ class CryptoPaperLoop:
         exits_only = exits_only or halted
 
         now = self._now()
+        if self.breakout_v2 and self.pending:
+            self._expire_passive_entries(now)
         pending = self._reconcile_pending(now)
         if pending and not self.practice and (not self.catalog_entries or self.pending):
             return {"enabled": True, "orders_submitted": 0, "skipped": None,
@@ -812,7 +950,7 @@ class CryptoPaperLoop:
                     except CryptoPaperError as exc:
                         decisions.append(self._error_decision(quote["pair"], "buy", exc))
                         break
-                decision = decide_crypto(
+                decision = self._breakout_decision(quote, now) if self.breakout_v2 else decide_crypto(
                     quote, [mid for _, mid in self.history.get(quote["pair"], [])][:-1],
                     None,
                     risk_cfg=risk_cfg, exposure=self._exposure(),

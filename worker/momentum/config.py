@@ -186,6 +186,22 @@ class Config:
     # Stop NEW stock entries once today's realized net stock P&L is at or
     # below minus this many USD. 0 = off. Exits are never blocked.
     stock_daily_loss_cutoff_usd: Decimal = Decimal("0")
+    # Crypto Confirmed Breakout V2 (paper only). Defaults keep today's
+    # crypto_spot_momentum_v1 rule and stay out of the reviewed hash.
+    # "momentum_v1" (default) or "confirmed_breakout_v2".
+    crypto_strategy: str = "momentum_v1"
+    # Central-time weekday entry windows, e.g. "09:15-11:30,14:00-17:00".
+    # Blank = no window limit. Outside the windows: no new entries; exits run.
+    crypto_entry_windows_ct: str = ""
+    # Max open crypto positions (held + pending buys) across all pairs. 0 = off.
+    crypto_max_open_positions: int = 0
+    # Trailing stop: activates once the bid is this fraction above the entry,
+    # then trails this fraction below the highest bid; never lowered. 0 = off.
+    crypto_trail_activate_pct: Decimal = Decimal("0")
+    crypto_trail_pct: Decimal = Decimal("0")
+    # Protective exits as a marketable limit IOC this fraction under the bid
+    # (remainder retried at market). 0 = legacy market IOC.
+    crypto_exit_limit_band_pct: Decimal = Decimal("0")
     # Last-trade age for the large-cap stock strategy only. None = inherit
     # StrategyConfig.max_quote_age_seconds (today's behavior). Quotes stay on
     # their own 2 s limit.
@@ -356,6 +372,19 @@ class Config:
             raise ConfigError("CRYPTO_MOMENTUM_MIN_RISE_PCT must be greater than 0 and at most 2")
         if type(self.crypto_stacked_entries_enabled) is not bool:
             raise ConfigError("CRYPTO_STACKED_ENTRIES_ENABLED must be true or false")
+        if self.crypto_strategy not in {"momentum_v1", "confirmed_breakout_v2"}:
+            raise ConfigError("CRYPTO_STRATEGY must be momentum_v1 or confirmed_breakout_v2")
+        if self.crypto_strategy == "confirmed_breakout_v2" and self.crypto_universe_mode != "static":
+            raise ConfigError("CRYPTO_STRATEGY=confirmed_breakout_v2 requires CRYPTO_UNIVERSE_MODE=static")
+        try:
+            from .crypto_breakout_v2 import parse_windows
+            parse_windows(self.crypto_entry_windows_ct)
+        except (ValueError, TypeError) as exc:
+            raise ConfigError("CRYPTO_ENTRY_WINDOWS_CT must look like 09:15-11:30,14:00-17:00") from exc
+        if type(self.crypto_max_open_positions) is not int or not 0 <= self.crypto_max_open_positions <= 10:
+            raise ConfigError("CRYPTO_MAX_OPEN_POSITIONS must be an integer from 0 to 10")
+        if bool(self.crypto_trail_activate_pct) != bool(self.crypto_trail_pct):
+            raise ConfigError("CRYPTO_TRAIL_ACTIVATE_PCT and CRYPTO_TRAIL_PCT must be set together")
         for name, value in (("CRYPTO_BREAK_EVEN_EXIT_ENABLED", self.crypto_break_even_exit_enabled),
                             ("CRYPTO_LEGACY_HARD_EXIT_ENABLED", self.crypto_legacy_hard_exit_enabled)):
             if type(value) is not bool:
@@ -372,7 +401,10 @@ class Config:
                 ("CRYPTO_TARGET_PCT", self.crypto_target_pct, Decimal("0.25")),
                 ("CRYPTO_RISK_PER_TRADE_USD", self.crypto_risk_per_trade_usd, Decimal("25")),
                 ("CRYPTO_DAILY_LOSS_CUTOFF_USD", self.crypto_daily_loss_cutoff_usd, Decimal("500")),
-                ("STOCK_DAILY_LOSS_CUTOFF_USD", self.stock_daily_loss_cutoff_usd, Decimal("500"))):
+                ("STOCK_DAILY_LOSS_CUTOFF_USD", self.stock_daily_loss_cutoff_usd, Decimal("500")),
+                ("CRYPTO_TRAIL_ACTIVATE_PCT", self.crypto_trail_activate_pct, Decimal("0.25")),
+                ("CRYPTO_TRAIL_PCT", self.crypto_trail_pct, Decimal("0.1")),
+                ("CRYPTO_EXIT_LIMIT_BAND_PCT", self.crypto_exit_limit_band_pct, Decimal("0.02"))):
             if (not isinstance(value, Decimal) or not value.is_finite()
                     or not 0 <= value <= maximum):
                 raise ConfigError(f"{name} must be 0 (off) or greater than 0 and at most {maximum}")
@@ -488,6 +520,15 @@ class Config:
                                                               "CRYPTO_DAILY_LOSS_CUTOFF_USD"),
                 stock_daily_loss_cutoff_usd=_decimal_or_zero(env.get("STOCK_DAILY_LOSS_CUTOFF_USD"),
                                                              "STOCK_DAILY_LOSS_CUTOFF_USD"),
+                crypto_strategy=(env.get("CRYPTO_STRATEGY") or "momentum_v1").strip().lower(),
+                crypto_entry_windows_ct=(env.get("CRYPTO_ENTRY_WINDOWS_CT") or "").strip(),
+                crypto_max_open_positions=_minutes(env.get("CRYPTO_MAX_OPEN_POSITIONS"),
+                                                   "CRYPTO_MAX_OPEN_POSITIONS", 10),
+                crypto_trail_activate_pct=_decimal_or_zero(env.get("CRYPTO_TRAIL_ACTIVATE_PCT"),
+                                                           "CRYPTO_TRAIL_ACTIVATE_PCT"),
+                crypto_trail_pct=_decimal_or_zero(env.get("CRYPTO_TRAIL_PCT"), "CRYPTO_TRAIL_PCT"),
+                crypto_exit_limit_band_pct=_decimal_or_zero(env.get("CRYPTO_EXIT_LIMIT_BAND_PCT"),
+                                                            "CRYPTO_EXIT_LIMIT_BAND_PCT"),
                 stock_max_trade_age_seconds=_optional_float(env.get("STOCK_MAX_TRADE_AGE_SECONDS")),
                 stock_quote_fallback_mode=(env.get("STOCK_QUOTE_FALLBACK_MODE") or "off").strip().lower(),
                 large_cap_entries_enabled=(True if env.get("LARGE_CAP_ENTRIES_ENABLED") in (None, "") else
@@ -610,6 +651,26 @@ class Config:
                   "CRYPTO_MAX_HOLD_MINUTES": 0}
         return None if policy == legacy else policy
 
+    def crypto_breakout_policy(self):
+        """Non-default Crypto Confirmed Breakout V2 keys, or None."""
+        policy = {}
+        if self.crypto_strategy != "momentum_v1":
+            from .crypto_breakout_v2 import PARAMS, RULE_NAME
+            policy["strategy"] = self.crypto_strategy
+            policy["rule"] = RULE_NAME
+            policy["params"] = PARAMS.review()
+            policy["entry_order"] = "limit_at_best_bid_gtc_cancel_20s_one_reprice"
+        if self.crypto_entry_windows_ct:
+            policy["entry_windows_ct"] = self.crypto_entry_windows_ct
+        if self.crypto_max_open_positions:
+            policy["max_open_positions"] = self.crypto_max_open_positions
+        if self.crypto_trail_activate_pct:
+            policy["trail_activate_pct"] = format(self.crypto_trail_activate_pct.normalize(), "f")
+            policy["trail_pct"] = format(self.crypto_trail_pct.normalize(), "f")
+        if self.crypto_exit_limit_band_pct:
+            policy["exit_limit_band_pct"] = format(self.crypto_exit_limit_band_pct.normalize(), "f")
+        return policy or None
+
     def execution_safety_policy(self):
         """Non-default Execution & Safety Foundation V2 keys, or None."""
         policy = {}
@@ -688,6 +749,10 @@ class Config:
             entry_exit = self.crypto_entry_exit_policy()
             if entry_exit is not None:
                 settings["crypto_paper_orders"]["entry_exit_policy"] = entry_exit
+            # Crypto Confirmed Breakout V2: absent at defaults.
+            v2 = self.crypto_breakout_policy()
+            if v2 is not None:
+                settings["crypto_paper_orders"]["breakout_v2_policy"] = v2
         # Absent unless enabled, so existing reviewed hashes are unchanged.
         if self.accounting_baseline_auto:
             settings["accounting_baseline_auto"] = "empty_inventory_proven_by_broker_v1"
@@ -744,6 +809,7 @@ class Config:
             "crypto_momentum_min_rise_pct": self.crypto_momentum_min_rise_pct,
             "crypto_entry_exit_policy": self.crypto_entry_exit_policy(),
             "execution_safety_policy": self.execution_safety_policy(),
+            "crypto_breakout_policy": self.crypto_breakout_policy(),
             "stock_max_trade_age_seconds": self.stock_max_trade_age_seconds,
             "stock_quote_fallback_mode": self.stock_quote_fallback_mode,
             "large_cap_entries_enabled": self.large_cap_entries_enabled,
