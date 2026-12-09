@@ -230,6 +230,12 @@ class Config:
     # gain/RVOL scanner gates; market_movers = whole-market Alpaca movers and
     # most-actives with no watch-side filters. Order risk controls are unchanged.
     day_trade_watch_policy: str = "small_cap_gates"
+    # DAY_TRADE_EXCLUDED_SYMBOLS: symbols the day-trade (movers) session never
+    # trades. None (default) = the large-cap WATCHLIST, exactly as before. When
+    # set, WATCHLIST symbols outside it are shared: both sessions may trade
+    # them, and an open position belongs to whichever session placed the latest
+    # equity buy (one account-wide equity slot makes that unambiguous).
+    day_trade_excluded_symbols: tuple | None = None
     sec_edgar_user_agent: str = field(default="", repr=False)
     db_path: str = "./data/momentum.sqlite3"
     export_dir: str = "./exports"
@@ -267,6 +273,11 @@ class Config:
             raise ConfigError("DAY_TRADE_FLOAT_MODE must be legacy or sec_outstanding")
         if self.day_trade_watch_policy not in DAY_TRADE_WATCH_POLICIES:
             raise ConfigError("DAY_TRADE_WATCH_POLICY must be small_cap_gates or market_movers")
+        if self.day_trade_excluded_symbols is not None:
+            excluded = tuple(self.day_trade_excluded_symbols)
+            if any(not isinstance(x, str) or not SYMBOL.fullmatch(x) for x in excluded) or len(set(excluded)) != len(excluded):
+                raise ConfigError("DAY_TRADE_EXCLUDED_SYMBOLS must be unique uppercase stock symbols")
+            object.__setattr__(self, "day_trade_excluded_symbols", excluded)
         if self.day_trade_float_mode == "sec_outstanding":
             from .sec_float import valid_sec_user_agent
             if not valid_sec_user_agent(self.sec_edgar_user_agent):
@@ -543,6 +554,8 @@ class Config:
                 day_trade_float_facts=float_facts,
                 day_trade_float_mode=env.get("DAY_TRADE_FLOAT_MODE", "legacy").strip().lower(),
                 day_trade_watch_policy=env.get("DAY_TRADE_WATCH_POLICY", "small_cap_gates").strip().lower(),
+                day_trade_excluded_symbols=(None if env.get("DAY_TRADE_EXCLUDED_SYMBOLS") in (None, "") else tuple(
+                    dict.fromkeys(x.strip().upper() for x in env["DAY_TRADE_EXCLUDED_SYMBOLS"].split(",") if x.strip()))),
                 sec_edgar_user_agent=env.get("SEC_EDGAR_USER_AGENT", "").strip(),
                 db_path=env.get("JOURNAL_PATH", "./data/momentum.sqlite3"),
                 export_dir=env.get("EXPORT_DIR", "./exports"),
@@ -684,6 +697,15 @@ class Config:
             policy["stock_daily_loss_cutoff_usd"] = format(self.stock_daily_loss_cutoff_usd.normalize(), "f")
         return policy or None
 
+    @property
+    def day_trade_scope_excluded(self) -> frozenset:
+        return frozenset(self.watchlist if self.day_trade_excluded_symbols is None else self.day_trade_excluded_symbols)
+
+    @property
+    def shared_stock_symbols(self) -> frozenset:
+        """WATCHLIST symbols both stock sessions may trade (empty by default)."""
+        return frozenset(self.watchlist) - self.day_trade_scope_excluded
+
     def review_hash(self):
         from .risk import RiskConfig
         strategy = _strategy(self.strategy_overrides)
@@ -767,6 +789,8 @@ class Config:
             if self.day_trade_watch_policy != "small_cap_gates":
                 from .day_trade_data import MARKET_MOVERS_POLICY
                 settings["day_trade_profile"]["watch_policy"] = MARKET_MOVERS_POLICY
+            if self.day_trade_excluded_symbols is not None:
+                settings["day_trade_profile"]["excluded_symbols"] = sorted(self.day_trade_excluded_symbols)
             if self.day_trade_float_facts:
                 settings["day_trade_profile"]["verified_float_facts"] = sorted(
                     fact.review_value() for fact in self.day_trade_float_facts)
@@ -825,6 +849,8 @@ class Config:
             "day_trade_verified_float_fact_count": len(self.day_trade_float_facts),
             "day_trade_float_mode": self.day_trade_float_mode,
             "day_trade_watch_policy": self.day_trade_watch_policy,
+            "day_trade_excluded_symbols": (list(self.day_trade_excluded_symbols)
+                                           if self.day_trade_excluded_symbols is not None else None),
             "quote_max_age_seconds": self.quote_max_age_seconds,
             "order_ttl_seconds": self.order_ttl_seconds,
             "strategy_overrides": self.strategy_overrides, "risk_overrides": self.risk_overrides,

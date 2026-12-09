@@ -29,8 +29,14 @@ PROFILE_SMALL_CAP = "experimental_v1"
 # session (day_trade_session.DayTradeScope); the large-cap path still requires
 # the large-cap strategy config id and watchlist, so it cannot submit these.
 PROFILE_CANDLE_IEX_V1 = "small_cap_candle_patterns_iex_v1"
+# Stocks Liquid Momentum V2 (strategy draft e02f53de): runs in the large-cap
+# watchlist session as a parallel sleeve next to the market_movers session.
+PRESET_LIQUID_MOMENTUM_V2 = "liquid_momentum_iex_v2"
+PROFILE_LIQUID_MOMENTUM_V2 = "liquid_momentum_iex_v2"
+LIQUID_MOMENTUM_UNIVERSE: tuple[str, ...] = ("SPY", "QQQ", "AAPL", "MSFT", "NVDA", "TSLA")
 APPROVED_PAPER_PROFILES = frozenset({
     PROFILE_LIQUID_IEX_V1, PROFILE_LIQUID_IEX_V2, PROFILE_SMALL_CAP, PROFILE_CANDLE_IEX_V1,
+    PROFILE_LIQUID_MOMENTUM_V2,
 })
 
 # Fixture feeds used by the synthetic demo and unit tests. They never satisfy
@@ -110,6 +116,44 @@ LIQUID_IEX_V2_DEFAULTS: dict[str, object] = {
     "allowed_symbols": LIQUID_IEX_UNIVERSE,
 }
 
+# Stocks Liquid Momentum V2 (draft e02f53de). Entries 10:00-12:00 ET
+# (09:00-11:00 CT), flat by 15:45 ET (14:45 CT). Thresholds per the draft.
+LIQUID_MOMENTUM_V2_DEFAULTS: dict[str, object] = {
+    "profile": PROFILE_LIQUID_MOMENTUM_V2,
+    "preset": PRESET_LIQUID_MOMENTUM_V2,
+    "min_price": Decimal("5"),
+    "max_price": Decimal("5000"),
+    "min_gain_pct": Decimal("0.01"),            # unused by this preset
+    "min_rvol": Decimal("1.5"),                 # time-of-day RVOL (same-clock, 30 sessions)
+    "min_impulse_mean_volume": 1,
+    "impulse_vol_vs_same_clock_median": None,
+    "max_spread": Decimal("5"),                 # absolute cap unused; the bps-of-mid check applies
+    "max_spread_bps": Decimal("8"),             # 0.08% of mid
+    "max_quote_age_seconds": Decimal("2"),
+    "trade_start_et": "10:00",
+    "entry_end_et": "12:00",
+    "trade_end_et": "15:45",
+    "max_hold_seconds": 5400,                   # 90 minutes
+    "target_r": Decimal("2"),
+    "requires_float_catalyst": False,
+    "allowed_symbols": LIQUID_MOMENTUM_UNIVERSE,
+    "stop_pct": Decimal("0.008"),
+    "target_pct": Decimal("0.02"),
+    "trail_activate_pct": Decimal("0.013"),
+    "trail_pct": Decimal("0.007"),
+    "entry_chase_pct": Decimal("0.0005"),
+    "breakout_lookback_bars": 6,
+    "breakout_pct": Decimal("0.0005"),
+    "volume_multiple": Decimal("1.5"),
+    "volume_lookback_bars": 20,
+    "max_bar_atr_multiple": Decimal("1.5"),
+    "min_close_position": Decimal("0.75"),
+    "max_entries_per_day": 3,
+    "max_entries_per_symbol_per_day": 1,
+    "max_stop_risk_usd": Decimal("8"),
+    "max_position_notional_usd": Decimal("1000"),
+}
+
 # Back-compat alias used by older tests / docs that imported LIQUID_IEX_DEFAULTS.
 LIQUID_IEX_DEFAULTS = LIQUID_IEX_V2_DEFAULTS
 
@@ -146,6 +190,23 @@ PRESETS: dict[str, PresetSpec] = {
         gated=False,
         gate_reasons=(),
         strategy_defaults=LIQUID_IEX_V1_DEFAULTS,
+    ),
+    PRESET_LIQUID_MOMENTUM_V2: PresetSpec(
+        preset_id=PRESET_LIQUID_MOMENTUM_V2,
+        profile=PROFILE_LIQUID_MOMENTUM_V2,
+        title="Stocks Liquid Momentum V2 (IEX)",
+        description=(
+            "5-minute momentum breakout on SPY, QQQ, AAPL, MSFT, NVDA, TSLA: above session VWAP, "
+            "EMA20 > EMA50, close 0.05% over the prior 6-bar high on 1.5x volume, time-of-day "
+            "RVOL >= 1.5. Marketable limit IOC (<= ask + 0.05%), 0.8% stop, 2% target, trailing "
+            "1.3%/0.7%, 90-minute max hold, flat by 15:45 ET. Paper only."
+        ),
+        default_watchlist=LIQUID_MOMENTUM_UNIVERSE,
+        required_feed="iex",
+        requires_float_catalyst=False,
+        gated=False,
+        gate_reasons=(),
+        strategy_defaults=LIQUID_MOMENTUM_V2_DEFAULTS,
     ),
     PRESET_SMALL_CAP_CATALYST: PresetSpec(
         preset_id=PRESET_SMALL_CAP_CATALYST,

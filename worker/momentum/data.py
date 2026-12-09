@@ -46,6 +46,22 @@ class SnapshotBuilder:
             raise BrokerError("Symbol metadata must be an object keyed by symbol")
         return metadata
 
+    def _momentum_v2(self):
+        try:
+            from .strategy import load_strategy
+            return bool(load_strategy(self.config.strategy_overrides).is_momentum_v2)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _momentum_fields(history, at, completed_until):
+        """Stocks Liquid Momentum V2 only: completed regular-session 5-minute bars
+        (prior sessions + today, from the same cached IEX minute history) and
+        today's session VWAP. Other presets never get these keys."""
+        from .stock_momentum_v2 import five_minute_bars, session_vwap
+        return {"bars_5m": five_minute_bars(history, completed_until),
+                "session_vwap": session_vwap(history, at.astimezone(NY).date(), completed_until)}
+
     def _requires_float_catalyst(self):
         try:
             from .strategy import load_strategy
@@ -193,6 +209,7 @@ class SnapshotBuilder:
                          "as_of": completed_until.isoformat(), "feed": self.config.data_feed,
                          "prior_sessions": prior_sessions, "history": baseline},
                 "same_clock_volume_median": {"feed": self.config.data_feed, "medians": same_clock_medians},
+                **(self._momentum_fields(history, at, completed_until) if self._momentum_v2() else {}),
                 "provenance": {"mode": "paper", "market_data": "Alpaca " + self.config.data_feed,
                                "metadata": "operator-supplied point-in-time facts",
                                "historical_adjustment": "raw", "synthetic": False},

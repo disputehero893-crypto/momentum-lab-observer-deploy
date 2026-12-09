@@ -79,10 +79,34 @@ class DayTradeScope:
     config_id: str
     excluded_symbols: frozenset
     event_prefix: str = EVENT_PREFIX
+    # WATCHLIST symbols both sessions may trade (DAY_TRADE_EXCLUDED_SYMBOLS set).
+    shared_symbols: frozenset = frozenset()
 
     def allows(self, symbol: str) -> bool:
         return (isinstance(symbol, str) and symbol not in self.excluded_symbols
                 and crypto_paper_pair(symbol) is None and "/" not in symbol)
+
+
+def latest_equity_buyer(journal, symbol: str) -> str | None:
+    """"paper" or "day_trade": the session whose buy request for ``symbol`` is newest.
+
+    Used only for shared symbols. The account-wide equity slot allows no new
+    buy while any equity position or open buy exists, so an open position in a
+    shared symbol always comes from the newest buy request for it.
+    """
+    best, owner = -1, None
+    for prefix in ("paper", EVENT_PREFIX):
+        try:
+            events = journal.events(event_type=prefix + "_order_requested")
+        except Exception:
+            continue
+        for event in events:
+            intent = (event.get("payload") or {}).get("intent") or {}
+            if intent.get("side") == "buy" and intent.get("symbol") == symbol:
+                seq = int(event.get("seq") or 0)
+                if seq > best:
+                    best, owner = seq, prefix
+    return owner
 
 
 def day_trade_claims(journal) -> tuple[frozenset, frozenset]:
@@ -102,16 +126,27 @@ def day_trade_claims(journal) -> tuple[frozenset, frozenset]:
     return frozenset(ids), frozenset(symbols)
 
 
-def foreign_filter(watchlist, claims: tuple[frozenset, frozenset]):
-    """Predicates for the large-cap session: rows owned by crypto or the day-trade session."""
+def foreign_filter(watchlist, claims: tuple[frozenset, frozenset], shared=frozenset(), owner=None):
+    """Predicates for the large-cap session: rows owned by crypto or the day-trade session.
+
+    ``shared`` symbols (empty by default) are owned per position by the newest
+    equity buyer (``owner(symbol)``) and per order by client_order_id.
+    """
     ids, symbols = claims
     watch = set(watchlist)
+    shared = frozenset(shared)
 
     def position(row):
-        return is_crypto_row(row) or (row.get("symbol") in symbols and row.get("symbol") not in watch)
+        symbol = row.get("symbol")
+        if symbol in shared:
+            return not is_crypto_row(row) and owner is not None and owner(symbol) == EVENT_PREFIX
+        return is_crypto_row(row) or (symbol in symbols and symbol not in watch)
 
     def order(row):
-        return is_crypto_row(row) or (str(row.get("client_order_id")) in ids and row.get("symbol") not in watch)
+        symbol = row.get("symbol")
+        if symbol in shared:
+            return str(row.get("client_order_id")) in ids
+        return is_crypto_row(row) or (str(row.get("client_order_id")) in ids and symbol not in watch)
     return position, order
 
 
@@ -197,7 +232,10 @@ class DayTradeEquitySession:
             watch_policy=self.watch_policy)
         self.engine = engine or SmallCapCandlePatternsIexV1(self.risk_config, self.providers,
                                                             data_feed=config.data_feed, params=self.params)
-        self.scope = DayTradeScope(PROFILE_ID, self.params.config_id, frozenset(config.watchlist))
+        excluded = getattr(config, "day_trade_scope_excluded", None)
+        self.scope = DayTradeScope(PROFILE_ID, self.params.config_id,
+                                   frozenset(config.watchlist) if excluded is None else excluded,
+                                   shared_symbols=frozenset(getattr(config, "shared_stock_symbols", frozenset())))
         self.blockers = [] if self.profile == PROFILE_ID else ["day_trade_profile_not_selected"]
         self.blockers += list(self.engine.blockers)
         self._day = None
@@ -363,6 +401,9 @@ class DayTradeEquitySession:
         for row in self.provider.positions():
             if is_crypto_row(row) or not self.scope.allows(row.get("symbol")):
                 continue  # crypto loop or large-cap watchlist: not ours to reconcile
+            if (row.get("symbol") in self.scope.shared_symbols
+                    and latest_equity_buyer(self.journal, row.get("symbol")) != EVENT_PREFIX):
+                continue  # shared symbol held by the large-cap sleeve
             if row.get("side") != "long":
                 errors.append("day_trade_short_or_unknown_position")
                 continue
@@ -381,6 +422,8 @@ class DayTradeEquitySession:
                 continue
             if row.get("client_order_id") in known:
                 open_own.append(row)
+            elif row.get("symbol") in self.scope.shared_symbols:
+                continue  # shared symbol: the large-cap sleeve reconciles its own orders
             else:
                 errors.append("day_trade_unowned_open_order")
         return {"known": known, "orders": orders, "owned": owned, "fills": fills, "open_own": open_own,
