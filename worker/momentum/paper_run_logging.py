@@ -541,10 +541,13 @@ class PaperRunLogger:
         if result not in (None, []):
             raise PaperRunLoggingError("response_invalid")
 
-    def log_blocker(self, reason, *, detail=None, event_key=None, occurred_at=None):
+    def log_blocker(self, reason, *, detail=None, event_key=None, occurred_at=None, context=None):
         self._require_run()
         code = reason if reason in BLOCKER_KINDS else "other"
         payload = {"reason": code, "detail": detail, "mode": "paper"}
+        if isinstance(context, dict):
+            # Optional structured detail (e.g. per-symbol quote status); display only.
+            payload["context"] = context
         if reason == "paper_execution_not_enabled" or reason == "paper_trading_disabled":
             payload["paper_trading_enabled"] = False
         key = event_key or ("blocker:" + self.run_key + ":" + code + ":" + _stamp(_time(occurred_at or self.clock())))

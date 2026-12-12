@@ -189,7 +189,9 @@ class Application:
                 "launch_blockers": [*self.config.paper_blockers(),
                                     "observation_runtime_cannot_execute_orders",
                                     "paper_order_execution_acceptance_not_completed",
-                                    *(latest["blockers"] if latest else ["observation_worker_has_no_current_cycle"])]}
+                                    *(latest["blockers"] if latest else ["observation_worker_has_no_current_cycle"])],
+                **({"launch_blocker_details": latest["blocker_details"]}
+                   if latest and latest.get("blocker_details") else {})}
 
     def run(self, run_id):
         if self.journal is None:

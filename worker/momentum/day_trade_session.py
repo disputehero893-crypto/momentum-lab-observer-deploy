@@ -34,6 +34,7 @@ from .execution_safety import STOCK_DAILY_LOSS_CUTOFF, stock_daily_loss_cutoff_h
 from .ledger import paper_session_ledger_valid
 from .models import NY, Decision, plain
 from .small_cap_candle_patterns_iex_v1 import PROFILE_ID, CandleIexV1Params, SmallCapCandlePatternsIexV1
+from . import stock_quote_fallback
 
 EVENT_PREFIX = "day_trade"
 REQUESTED = EVENT_PREFIX + "_order_requested"
@@ -224,7 +225,9 @@ class DayTradeEquitySession:
         self.profile = config.day_trade_profile
         self.exploration = getattr(config, "paper_exploration_enabled", False)
         self.watch_policy = getattr(config, "day_trade_watch_policy", "small_cap_gates")
-        self.params = CandleIexV1Params(paper_exploration_enabled=self.exploration, watch_policy=self.watch_policy)
+        self.params = CandleIexV1Params(
+            paper_exploration_enabled=self.exploration, watch_policy=self.watch_policy,
+            opening_range_guard=bool(getattr(config, "day_trade_opening_range_guard_enabled", False)))
         self.risk_config = RiskConfig(**config.risk_overrides)
         self.providers = providers if providers is not None else build_provider_set(
             os.environ if env is None else env, float_facts=config.day_trade_float_facts,
@@ -247,6 +250,7 @@ class DayTradeEquitySession:
         self._last_bar: dict[str, datetime] = {}
         self._loaded: set[str] = set()
         self._tradable: dict[str, bool] = {}
+        self._last_raw_snapshot: dict[str, dict] = {}
         self.last_evidence: dict | None = None
         self.last_status: dict = {"profile": self.profile, "active": False, "blockers": list(self.blockers)}
 
@@ -486,6 +490,9 @@ class DayTradeEquitySession:
     # ---- market data -------------------------------------------------------------
     def _quote(self, symbol) -> dict | None:
         raw = (self.provider.snapshots([symbol]) or {}).get(symbol) or {}
+        # Kept only so the observe-only quote fallback can reuse latestTrade from
+        # this same response (no extra API call). Never read by risk or orders.
+        self._last_raw_snapshot[symbol] = raw if isinstance(raw, dict) else {}
         q = raw.get("latestQuote") or {}
         if "bp" not in q or "ap" not in q:
             return None
@@ -735,6 +742,33 @@ class DayTradeEquitySession:
                 continue
         return decisions
 
+    def _observe_quote_fallback(self, status, intent, quote, bar):
+        """OBSERVE-ONLY (STOCK_QUOTE_FALLBACK_MODE=observe): log what a synthetic IEX
+        quote would have done for an accepted entry whose real quote is unusable.
+
+        The returned record is appended to ``status`` for paper_events logging only;
+        the caller keeps the real quote for the screen and for submission."""
+        try:
+            if stock_quote_fallback.fallback_mode(self.config) != stock_quote_fallback.MODE_OBSERVE:
+                return None
+            if len(status.get("quote_fallback_observations") or ()) >= stock_quote_fallback.MOVERS_MAX_OBSERVATIONS:
+                return None
+            symbol = intent.get("symbol")
+            series = (getattr(self.engine, "series", {}) or {}).get((symbol, "1m"))
+            bars = list(series.bars) if series is not None and getattr(series, "bars", None) else (
+                [bar] if bar is not None else [])
+            record = stock_quote_fallback.observe_movers_entry(
+                self.config, symbol=symbol, quote=quote,
+                raw_snapshot=self._last_raw_snapshot.get(symbol),
+                bars=bars, now=self.clock(), max_quote_age_seconds=self.risk_config.max_quote_age_seconds,
+                entry_limit=intent.get("entry_limit"), watch_policy=self.watch_policy)
+            if record is not None:
+                record["pattern"] = intent.get("pattern")
+                status.setdefault("quote_fallback_observations", []).append(record)
+            return record
+        except Exception:
+            return None
+
     def cycle(self, *, execute: bool, session_ledger: dict | None, allow_entries: bool = True) -> dict:
         status = {"profile": self.profile, "active": False, "execute": bool(execute), "blockers": list(self.blockers),
                   "actions": [], "decisions": [], "exit_fills": [], "errors": [], "orders_submitted": 0}
@@ -876,6 +910,7 @@ class DayTradeEquitySession:
                 return True
             return check
 
+        decision_bars = {id(decision): bar for bar, decision in observed}
         for decision in decisions:
             if not decision.accepted:
                 continue
@@ -883,6 +918,7 @@ class DayTradeEquitySession:
             signal_observed_at = intent.get("observed_at")  # bar-end time of the signal (telemetry)
             sym = intent.get("symbol")
             action = {"kind": None, "symbol": sym, "submitted": False, "pattern": intent.get("pattern")}
+            fallback = None
             try:
                 if intent.get("action") == "cancel_entry":
                     action["kind"] = "day_trade_cancel_entry"
@@ -944,7 +980,9 @@ class DayTradeEquitySession:
                         # Execution & Safety Foundation V2: no NEW stock entries today.
                         action["skipped"] = STOCK_DAILY_LOSS_CUTOFF
                     else:
+                        self._last_raw_snapshot.pop(sym, None)
                         quote = self._quote(sym)
+                        fallback = self._observe_quote_fallback(status, intent, quote, decision_bars.get(id(decision)))
                         if quote is None:
                             raise PaperDisabled("no_quote_for_entry")
                         stamp = self.clock().isoformat()
@@ -980,6 +1018,10 @@ class DayTradeEquitySession:
                 action["error"] = str(exc)[:120] if isinstance(exc, PaperDisabled) else type(exc).__name__
                 action["error_code"] = (_SUBMISSION_REFUSALS.get(str(exc), "submission_refused")
                                         if isinstance(exc, PaperDisabled) else "submission_failed")
+            if fallback is not None:
+                # Telemetry only: what the real path did with the real quote.
+                fallback["real_outcome"] = (action.get("error_code") or action.get("paper_intent_reason")
+                                            or action.get("skipped") or ("submitted" if action["submitted"] else None))
             if action["kind"] == "day_trade_entry" and not action["submitted"]:
                 self.engine.pending.pop(sym, None)  # never hold a slot for an order that was not sent
             if action["kind"] == "day_trade_entry":
