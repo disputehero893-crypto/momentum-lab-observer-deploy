@@ -92,6 +92,10 @@ use `America/New_York` with daylight saving time.
   matching `feed`; a supplied `symbol` must match.
 - `last_trade`: `price`, `timestamp`, `received_at`, matching `feed` and matching
   `symbol`. The adapter is responsible for eligible trade-condition filtering.
+  In the paper session the last trade must be no older than
+  `STOCK_MAX_TRADE_AGE_SECONDS` (default 30 s; see "IEX last-trade freshness"
+  below). A direct `evaluate_setup` call without `max_trade_age_seconds` still
+  applies the 2 s quote limit to the trade.
 - `facts`: `previous_close`, and, for this gated preset only, `float_shares`,
   `float_effective_at`, `float_known_at`, `catalyst_confirmed`,
   `catalyst_published_at`, and `catalyst_known_at`. The liquid IEX default
@@ -227,6 +231,52 @@ the position is flat. The caller's broker-order reconciliation remains necessary
 until confirmed fills establish flatness. A loss trigger therefore cannot
 guarantee the realized loss remains at its configured dollar threshold.
 
+## Stocks Movers Opening-Range Guard V1 (movers path, OFF by default)
+
+Strategist draft `af8e0f6a-d036-47a6-a4d9-1aa52159b560`, paper only. Setting:
+`DAY_TRADE_OPENING_RANGE_GUARD_ENABLED` (default `false`). Code:
+`momentum/movers_opening_range_guard.py`, called from
+`SmallCapCandlePatternsIexV1.admit` only when the flag is true AND
+`DAY_TRADE_WATCH_POLICY=market_movers`.
+
+What it does NOT touch (Derek, 2026-12-08: no guard rails on which movers are
+watched): the movers scanner, `refresh_candidates`, `MOVERS_MAX_EVAL`, the
+tradability check, bar requests, the watchlist and the large-cap sleeve. Every
+mover is still scanned, watched and evaluated; only an entry the candle engine
+already accepted can be changed or refused.
+
+Entry rules when enabled (times ET; CT = ET - 1h):
+
+* No entries before the 15-minute opening range completes (09:45 ET, 08:45 CT).
+  The range is the high/low of the session's IEX 1-minute bars that start in
+  09:30-09:44. No bars in the range = `opening_range_unavailable`.
+* Stop at one tick under the opening-range low instead of the pattern stop.
+  If that is within 1% of the entry, the stop is widened to 1%. An entry at or
+  below the range low is refused (`entry_at_or_below_opening_range_low`).
+  The existing order controls still apply on top: `max_stop_pct` (4% 1m / 8%
+  5m), the chase cap, the $25 per-trade risk sizing, $1,000 notional and one
+  position. A wide opening range therefore often ends as `stop_wider_than_max_pct`.
+* Small-cap gapper = gap >= 10% (first regular-session bar open vs the scanner
+  row's prior close) and market cap under $300M. The movers path has no
+  market-cap source, so an unknown cap counts as small cap (conservative).
+  Gappers get half size (rounded down). After 10:00 ET (09:00 CT) a gapper entry
+  needs a new high of day: the signal bar's high and the entry must be above
+  the session high so far and above the premarket high when the scanner row
+  carries one (`small_cap_gapper_after_cutoff_needs_new_high`).
+* The draft's "prefer market cap >= $2B for full size" is logged only
+  (`full_size_market_cap_preferred` when a cap is known); it never sizes.
+
+The accepted intent carries an `opening_range_guard` block (range high/low,
+pattern stop, guard stop, gap, small-cap flag, size multiplier) so the draft's
+judge ("first 30 stock entries; stop-out rate and net expectancy vs the current
+scanner") can be read from paper_events. Rejections carry the same block in
+the decision metrics.
+
+Hash: absent while false, so the default review hash and the candle profile
+`config_id` are unchanged. When true, `day_trade_profile.opening_range_guard`
+(policy id + parameters) is added to the review hash and the params
+`config_id` changes; set `PAPER_REVIEWED_CONFIG_HASH` in the same write.
+
 ## Verification
 
 From this `worker` directory, run:
@@ -242,3 +292,29 @@ and unrealized P&L in the daily trigger, partial exposure, persistence, explicit
 reconciliation, entry halt versus emergency kill, and truthful exit intentions.
 Synthetic tests establish those invariants. Historical validation and broker
 execution testing are separate work and cannot be inferred from this test suite.
+
+## IEX last-trade freshness (`STOCK_MAX_TRADE_AGE_SECONDS`)
+
+The large-cap paper session rejects a setup as `stale_trade` when the IEX last
+trade is older than `STOCK_MAX_TRADE_AGE_SECONDS`. The default is **30 s**
+(`DEFAULT_STOCK_MAX_TRADE_AGE_SECONDS`), env-overridable within `0 < x <= 60`.
+Bid/ask quote freshness is separate and stays at 2 s, so the price used for
+the entry limit and risk sizing is still a fresh quote.
+
+Why 30 s and not 2 s: IEX carries only a small share of consolidated volume,
+so even liquid names go several seconds between IEX prints.
+
+| Evidence | 2 s | 15 s |
+| --- | --- | --- |
+| paper_events stale_trade share of in-window AAPL/MSFT/SPY evaluations (Nov 30 vs Dec 1-8, 2026) | 23.6% (SPY 43.6%, AAPL 23.2%, MSFT 4.1%) | 2.6% (SPY 4.4%, AAPL 2.4%, MSFT 0.9%) |
+
+IEX one-minute bars (Oct 2025 - Oct 2026, 09:35-15:45 ET, 251 sessions) show a
+median of 2.3k (SPY), 2.4k (AAPL) and 1.3k (MSFT) IEX shares per minute, with
+0.44%, 0.53% and 0.73% of minutes having no IEX print at all. At roughly 100
+shares per print that is a mean gap of about 2.5-4.5 s, which explains the 2 s
+rejection rate; 15 s still cuts in on quieter minutes (MSFT has 13% of minutes
+with 500 shares or fewer). At 30 s the remaining `stale_trade` rejections are
+essentially the genuinely empty-tape minutes, which is what the check is for.
+The review hash always includes the effective value, so changing it requires a
+new `PAPER_REVIEWED_CONFIG_HASH`.
+

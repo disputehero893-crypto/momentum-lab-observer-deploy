@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -49,6 +50,20 @@ def _optional_float(raw):
     if raw is None or str(raw).strip() == "":
         return None
     return float(raw)
+
+# IEX-only last-trade freshness for the large-cap stock strategy. Evidence
+# (paper_events, Nov 30 - Dec 8 2026, AAPL/MSFT/SPY in-window evaluations):
+# 2 s rejected 23.6% as stale_trade, 15 s still 2.6% (SPY 4.4%). IEX 1-minute
+# bars Oct 2025 - Oct 2026 show median 1.3k-2.4k shares/min and 0.4-0.7% of
+# 09:35-15:45 minutes with no IEX print at all, so 30 s leaves the residual
+# to genuinely quiet tape. Bid/ask freshness is unchanged (2 s).
+DEFAULT_STOCK_MAX_TRADE_AGE_SECONDS = 30.0
+MAX_STOCK_MAX_TRADE_AGE_SECONDS = 60.0
+
+def _stock_max_trade_age(raw):
+    """Unset or blank env uses the IEX default; otherwise a float (validated later)."""
+    value = _optional_float(raw)
+    return DEFAULT_STOCK_MAX_TRADE_AGE_SECONDS if value is None else value
 
 def _crypto_entry_max_spread(raw):
     if raw is None or str(raw).strip() == "":
@@ -202,10 +217,12 @@ class Config:
     # Protective exits as a marketable limit IOC this fraction under the bid
     # (remainder retried at market). 0 = legacy market IOC.
     crypto_exit_limit_band_pct: Decimal = Decimal("0")
-    # Last-trade age for the large-cap stock strategy only. None = inherit
-    # StrategyConfig.max_quote_age_seconds (today's behavior). Quotes stay on
-    # their own 2 s limit.
-    stock_max_trade_age_seconds: float | None = None
+    # Last-trade age for the large-cap stock strategy only (stale_trade).
+    # Defaults to DEFAULT_STOCK_MAX_TRADE_AGE_SECONDS because IEX prints are
+    # sparse: the old inherited 2 s quote limit rejected ~24% of in-window
+    # evaluations. Env STOCK_MAX_TRADE_AGE_SECONDS overrides it (0 < x <= 60).
+    # Quotes stay on their own 2 s limit.
+    stock_max_trade_age_seconds: float = 30.0
     # OBSERVE-ONLY stock IEX quote fallback: "off" (default) or "observe".
     # observe re-evaluates setups on a synthetic quote built from the IEX last
     # trade plus a 1-minute-bar spread proxy and logs the tagged result. It
@@ -230,6 +247,13 @@ class Config:
     # gain/RVOL scanner gates; market_movers = whole-market Alpaca movers and
     # most-actives with no watch-side filters. Order risk controls are unchanged.
     day_trade_watch_policy: str = "small_cap_gates"
+    # DAY_TRADE_OPENING_RANGE_GUARD_ENABLED (Strategist draft af8e0f6a "Stocks
+    # Movers Opening-Range Guard V1"). Off by default and absent from the hash.
+    # market_movers path only, entry decisions only: no entries before 09:45 ET
+    # (08:45 CT), stop at the 15-minute opening-range low (min 1%), small-cap
+    # gappers half size and a new-high requirement after 10:00 ET. Never limits
+    # which movers are scanned or watched.
+    day_trade_opening_range_guard_enabled: bool = False
     # DAY_TRADE_EXCLUDED_SYMBOLS: symbols the day-trade (movers) session never
     # trades. None (default) = the large-cap WATCHLIST, exactly as before. When
     # set, WATCHLIST symbols outside it are shared: both sessions may trade
@@ -423,9 +447,9 @@ class Config:
             raise ConfigError("CRYPTO_STOP_PCT must be 0 (off) or at least 0.003")
         if self.crypto_target_pct and self.crypto_target_pct <= Decimal("0.006"):
             raise ConfigError("CRYPTO_TARGET_PCT must be 0 (off) or greater than the 0.5% round-trip fee")
-        if self.stock_max_trade_age_seconds is not None and (
-                type(self.stock_max_trade_age_seconds) not in (int, float)
-                or not 0 < self.stock_max_trade_age_seconds <= 60):
+        if (type(self.stock_max_trade_age_seconds) not in (int, float)
+                or not math.isfinite(self.stock_max_trade_age_seconds)
+                or not 0 < self.stock_max_trade_age_seconds <= MAX_STOCK_MAX_TRADE_AGE_SECONDS):
             raise ConfigError("STOCK_MAX_TRADE_AGE_SECONDS must be greater than 0 and at most 60")
         if self.stock_quote_fallback_mode not in {"off", "observe"}:
             raise ConfigError("STOCK_QUOTE_FALLBACK_MODE must be off or observe")
@@ -540,7 +564,7 @@ class Config:
                 crypto_trail_pct=_decimal_or_zero(env.get("CRYPTO_TRAIL_PCT"), "CRYPTO_TRAIL_PCT"),
                 crypto_exit_limit_band_pct=_decimal_or_zero(env.get("CRYPTO_EXIT_LIMIT_BAND_PCT"),
                                                             "CRYPTO_EXIT_LIMIT_BAND_PCT"),
-                stock_max_trade_age_seconds=_optional_float(env.get("STOCK_MAX_TRADE_AGE_SECONDS")),
+                stock_max_trade_age_seconds=_stock_max_trade_age(env.get("STOCK_MAX_TRADE_AGE_SECONDS")),
                 stock_quote_fallback_mode=(env.get("STOCK_QUOTE_FALLBACK_MODE") or "off").strip().lower(),
                 large_cap_entries_enabled=(True if env.get("LARGE_CAP_ENTRIES_ENABLED") in (None, "") else
                                            flag(env.get("LARGE_CAP_ENTRIES_ENABLED"), "LARGE_CAP_ENTRIES_ENABLED")),
@@ -554,6 +578,8 @@ class Config:
                 day_trade_float_facts=float_facts,
                 day_trade_float_mode=env.get("DAY_TRADE_FLOAT_MODE", "legacy").strip().lower(),
                 day_trade_watch_policy=env.get("DAY_TRADE_WATCH_POLICY", "small_cap_gates").strip().lower(),
+                day_trade_opening_range_guard_enabled=flag(env.get("DAY_TRADE_OPENING_RANGE_GUARD_ENABLED"),
+                                                           "DAY_TRADE_OPENING_RANGE_GUARD_ENABLED"),
                 day_trade_excluded_symbols=(None if env.get("DAY_TRADE_EXCLUDED_SYMBOLS") in (None, "") else tuple(
                     dict.fromkeys(x.strip().upper() for x in env["DAY_TRADE_EXCLUDED_SYMBOLS"].split(",") if x.strip()))),
                 sec_edgar_user_agent=env.get("SEC_EDGAR_USER_AGENT", "").strip(),
@@ -789,15 +815,19 @@ class Config:
             if self.day_trade_watch_policy != "small_cap_gates":
                 from .day_trade_data import MARKET_MOVERS_POLICY
                 settings["day_trade_profile"]["watch_policy"] = MARKET_MOVERS_POLICY
+            if self.day_trade_opening_range_guard_enabled:
+                from .movers_opening_range_guard import DEFAULT_GUARD
+                settings["day_trade_profile"]["opening_range_guard"] = DEFAULT_GUARD.public()
             if self.day_trade_excluded_symbols is not None:
                 settings["day_trade_profile"]["excluded_symbols"] = sorted(self.day_trade_excluded_symbols)
             if self.day_trade_float_facts:
                 settings["day_trade_profile"]["verified_float_facts"] = sorted(
                     fact.review_value() for fact in self.day_trade_float_facts)
-        # Absent until set, so today's reviewed hash is unchanged at default.
-        if self.stock_max_trade_age_seconds is not None:
-            settings["stock_max_trade_age_seconds"] = str(
-                Decimal(str(self.stock_max_trade_age_seconds)).normalize())
+        # Always present: the effective stale_trade cutoff is reviewed. An
+        # explicit STOCK_MAX_TRADE_AGE_SECONDS equal to the default hashes the
+        # same as leaving it unset.
+        settings["stock_max_trade_age_seconds"] = str(
+            Decimal(str(self.stock_max_trade_age_seconds)).normalize())
         # Execution & Safety Foundation V2. Absent while every key is at its
         # default so existing reviewed hashes are unchanged.
         safety = self.execution_safety_policy()
@@ -849,6 +879,7 @@ class Config:
             "day_trade_verified_float_fact_count": len(self.day_trade_float_facts),
             "day_trade_float_mode": self.day_trade_float_mode,
             "day_trade_watch_policy": self.day_trade_watch_policy,
+            "day_trade_opening_range_guard_enabled": bool(self.day_trade_opening_range_guard_enabled),
             "day_trade_excluded_symbols": (list(self.day_trade_excluded_symbols)
                                            if self.day_trade_excluded_symbols is not None else None),
             "quote_max_age_seconds": self.quote_max_age_seconds,

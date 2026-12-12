@@ -8,15 +8,17 @@ from momentum.presets import APPROVED_PAPER_PROFILES
 from momentum.risk import RiskConfig, RiskManager
 from momentum.strategy import load_strategy
 
-# Golden hashes for the current stock risk profile.
-DEFAULT_HASH = "2fd92ffeec6dabfa9156cd32a23bbfbd1ada15517da8543e17501b12bd32f3a8"
-EMPTY_ENV_HASH = "967ee2aa1c10fe71af86c7133b1219c9b98a5c30519a0e3695a3390b1bb4ad49"
+# Golden hashes for the current stock risk profile. These include the 30 s
+# IEX STOCK_MAX_TRADE_AGE_SECONDS default (before it: 2fd92ffe..., aaa59bec...,
+# eae5fdec..., EMPTY_ENV 967ee2aa... with the inherited 2 s last-trade limit).
+DEFAULT_HASH = "5c51aaa307447c689e4588e106e39697c28915b901e3495ef72a7b89894d9d50"
+EMPTY_ENV_HASH = "f5a3a4614ca31ee5a93d1fdb08aee9c22c1bf424cf8085185413724ed3dbbf1f"
 # Same shape as the reviewed hosted worker (stock watchlist + armed crypto paper), no secrets.
 HOSTED_SHAPE_ENV = {"MOMENTUM_MODE": "paper", "WATCHLIST": "AAPL,MSFT,SPY",
                     "CRYPTO_WATCHLIST": "BTC/USD,ETH/USD,SOL/USD", "CRYPTO_PAPER_EXECUTION_ENABLED": "true"}
-HOSTED_SHAPE_HASH = "aaa59bec7e16943c72a8251decbc23af4ee03bddf927b545364f3a76493dab69"
+HOSTED_SHAPE_HASH = "d609e84f4d6eddc9cba7e6693f4e4150da8b265d4c9f5430bf1624ad259dc130"
 # The same hosted shape with DAY_TRADE_PROFILE=small_cap_candle_patterns_iex_v1.
-CANDLE_IEX_HOSTED_SHAPE_HASH = "eae5fdecb842a2d4fa33ffb1665b27a06112f30f23da637afcffdb5d63726e66"
+CANDLE_IEX_HOSTED_SHAPE_HASH = "75f6502306cb570111c53220ad516c4b0790ee2f323c6b9aba9c60c203e4c28d"
 
 
 class OffByDefaultTests(unittest.TestCase):

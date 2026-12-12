@@ -38,6 +38,7 @@ from .forex_observation import (ForexWatchCollector, forex_watch_summary,
 from .oanda import OandaPracticeClient
 from . import paper_run_hooks
 from .session import PaperSession
+from .quote_blocker_detail import BLOCKER as QUOTE_BLOCKER, quote_blocker_detail
 
 
 class ObservationError(RuntimeError):
@@ -69,6 +70,7 @@ def journal_observation_record(result):
         "accounting_complete": accounting.get("complete"),
         "session_reconciled": session.get("reconciled"),
         "session_errors": session.get("errors"),
+        **({"blocker_details": result["blocker_details"]} if result.get("blocker_details") else {}),
     }
 
 
@@ -765,6 +767,12 @@ class ObservationWorker:
                 result["data_feed"] = data
                 result["market_watch"] = watch
                 result["blockers"].extend(blockers)
+                if QUOTE_BLOCKER in blockers:
+                    # Structured per-symbol detail beside the unchanged legacy
+                    # string. Display only; it does not gate any entry path.
+                    detail = quote_blocker_detail(watch)
+                    if detail is not None:
+                        result["blocker_details"] = {QUOTE_BLOCKER: detail}
                 if self.forex_collector is not None and not self.stop_event.is_set():
                     # Separate GET-only practice pricing; forex failure cannot fail stock reads.
                     try:

@@ -107,3 +107,93 @@ def observe(config, snapshot, strategy, *, max_trade_age_seconds=None):
         record["reasons"] = [getattr(error, "code", None) or type(error).__name__]
     # Observation only. The accepted flag stays False even for a would-accept setup.
     return record
+
+
+# ---- market-movers / day-trade path -------------------------------------------------
+# The day-trade session (DAY_TRADE_WATCH_POLICY=market_movers or small_cap_gates)
+# decides on completed 1-minute bars; the IEX quote is only read for an accepted
+# entry, where a missing quote aborts the entry (no_quote_for_entry) and a stale one
+# fails the paper screen (stale_or_invalid_feed). This observer re-runs that same
+# quote-freshness gate on a synthetic quote. It reuses the snapshot response the
+# session already fetched (latestTrade) and the bars the engine already holds, so it
+# makes no extra API calls. Bounded to MOVERS_MAX_OBSERVATIONS per cycle.
+MOVERS_PATH = "day_trade"
+MOVERS_MAX_OBSERVATIONS = 5
+
+
+def _bar_value(row, key):
+    value = row.get(key) if isinstance(row, dict) else getattr(row, key, None)
+    return decimal_value(value, "bar." + key)
+
+
+def _movers_spread_proxy(bars):
+    rows = list(bars or ())[-PROXY_BARS:]
+    ranges = [_bar_value(row, "high") - _bar_value(row, "low") for row in rows]
+    if not ranges or any(value < 0 for value in ranges):
+        raise InputError("fallback_bars_missing")
+    return max(Decimal(median(ranges)), MIN_PROXY), len(ranges)
+
+
+def observe_movers_entry(config, *, symbol, quote, raw_snapshot, bars, now, max_quote_age_seconds,
+                         entry_limit=None, watch_policy=None):
+    """Observation record for one accepted day-trade entry whose real IEX quote is unusable.
+
+    Returns None when the mode is off or the real quote is usable. Never raises and
+    never returns an order, intent, price to trade or quantity. The session keeps
+    using the real quote (or lack of one) for the screen and for submission."""
+    try:
+        if fallback_mode(config) != MODE_OBSERVE:
+            return None
+        if quote is None:
+            problem = "quote_missing"
+        else:
+            try:
+                problem = quote_problem({"quote": quote, "now": now.isoformat()}, max_quote_age_seconds)
+            except Exception:
+                problem = "quote_stale"
+        if problem is None:
+            return None
+        record = {"mode": MODE_OBSERVE, "observe_only": True, "trigger": problem, "proxy_source": PROXY_SOURCE,
+                  "accepted": False, "would_accept": False, "reasons": [], "order_path": "none",
+                  "path": MOVERS_PATH, "symbol": str(symbol), "watch_policy": watch_policy,
+                  "strategy_accepted": True, "risk_caps_evaluated": False}
+        try:
+            trade = (raw_snapshot or {}).get("latestTrade") if isinstance(raw_snapshot, dict) else None
+            if not isinstance(trade, dict):
+                raise InputError("fallback_last_trade_missing")
+            try:
+                price = decimal_value(trade.get("p"), "last_trade.price")
+            except (InputError, ValueError, TypeError, ArithmeticError):
+                raise InputError("fallback_last_trade_missing")
+            if price <= 0:
+                raise InputError("fallback_last_trade_missing")
+            proxy, used = _movers_spread_proxy(bars)
+            half = proxy / 2
+            bid, ask = price - half, price + half
+            record.update(last_trade_price=str(price), spread_proxy=str(proxy), spread_proxy_bars=used,
+                          synthetic_bid=str(bid), synthetic_ask=str(ask),
+                          spread_proxy_bps=str((proxy / price * 10000).quantize(Decimal("0.01"))))
+            reasons = []
+            if bid <= 0:
+                reasons.append("number_must_be_positive")
+            try:
+                age = (now - timestamp(trade.get("t"), "last_trade.timestamp")).total_seconds()
+            except (InputError, ValueError, TypeError, ArithmeticError):
+                age = None
+            record["last_trade_age_seconds"] = None if age is None else round(age, 3)
+            # Same freshness rule the paper screen applies to the real quote.
+            if age is None or age < 0 or age > float(max_quote_age_seconds):
+                reasons.append("stale_or_invalid_feed")
+            if entry_limit is not None:
+                try:
+                    record["synthetic_ask_above_entry_limit"] = bool(ask > decimal_value(entry_limit, "entry_limit"))
+                except (InputError, ValueError, TypeError, ArithmeticError):
+                    pass
+            record.update(reasons=reasons, would_accept=not reasons)
+        except (InputError, ValueError, TypeError, ArithmeticError, KeyError, AttributeError) as error:
+            record["reasons"] = [getattr(error, "code", None) or str(error) or type(error).__name__]
+        # Observation only. The accepted flag stays False even for a would-accept setup.
+        record["accepted"] = False
+        return record
+    except Exception:
+        return None

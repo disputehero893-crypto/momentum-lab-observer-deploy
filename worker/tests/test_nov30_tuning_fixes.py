@@ -4,7 +4,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 import unittest
 
-from momentum.config import Config, ConfigError
+from momentum.config import DEFAULT_STOCK_MAX_TRADE_AGE_SECONDS, Config, ConfigError
 from momentum.crypto_paper_strategy import MIN_RISE, decide_crypto, min_rise_from_config
 from momentum.day_trade_session import scanner_picks_payload
 from momentum.paper_run_hooks import record_cycle
@@ -42,7 +42,8 @@ PROD_SHAPE = {
     "OANDA_PRACTICE_ORDERS_ENABLED": "false",
     "CRYPTO_MAX_QUOTE_AGE_SECONDS": "10",
 }
-PROD_SHAPE_HASH = "00b33bf8737fa60ea3a3c1b2dfc61d58290d6c9862b7c6e2012a88fdbed6f4e0"
+# Includes the 30 s IEX last-trade default (00b33bf8... with the old inherited 2 s).
+PROD_SHAPE_HASH = "5d7596261071a575720b625d69121d0e10920a7e5e5d437c07c91e624457bb36"
 
 
 def _quote(mid="100", age_ms=100):
@@ -109,17 +110,50 @@ class CryptoMomentumRiseTests(unittest.TestCase):
 
 
 class StockTradeAgeTests(unittest.TestCase):
-    def test_unset_default_preserves_hash_and_current_2s_behavior(self):
+    def test_unset_defaults_to_30s_for_sparse_iex_prints(self):
         unset = Config.from_env(CRYPTO_BASE)
-        self.assertIsNone(unset.stock_max_trade_age_seconds)
-        self.assertEqual(unset.review_hash(), Config.from_env(CRYPTO_BASE).review_hash())
+        self.assertEqual(unset.stock_max_trade_age_seconds, 30.0)
+        self.assertEqual(unset.stock_max_trade_age_seconds, DEFAULT_STOCK_MAX_TRADE_AGE_SECONDS)
+        self.assertEqual(Config().stock_max_trade_age_seconds, 30.0)
+        blank = Config.from_env({**CRYPTO_BASE, "STOCK_MAX_TRADE_AGE_SECONDS": "  "})
+        self.assertEqual(blank.stock_max_trade_age_seconds, 30.0)
+        self.assertEqual(blank.review_hash(), unset.review_hash())
+        self.assertEqual(unset.public()["stock_max_trade_age_seconds"], 30.0)
+
+    def test_explicit_default_hashes_the_same_as_unset(self):
+        unset = Config.from_env(PROD_SHAPE)
+        for raw in ("30", "30.0", "30.00"):
+            with self.subTest(raw=raw):
+                explicit = Config.from_env({**PROD_SHAPE, "STOCK_MAX_TRADE_AGE_SECONDS": raw})
+                self.assertEqual(explicit.review_hash(), unset.review_hash())
+
+    def test_effective_cutoff_is_always_in_the_review_hash(self):
+        values = {Config.from_env({**PROD_SHAPE, "STOCK_MAX_TRADE_AGE_SECONDS": raw}).review_hash()
+                  for raw in ("2", "15", "30", "45", "60")}
+        self.assertEqual(len(values), 5)
+
+    def test_iex_gap_inside_default_is_not_stale_but_past_it_is(self):
+        cfg = Config.from_env(CRYPTO_BASE)
+        snapshot = valid_snapshot()
+        now = datetime.fromisoformat(snapshot["now"].replace("Z", "+00:00"))
+        for age, stale in ((5, False), (15, False), (29, False), (31, True), (45, True)):
+            with self.subTest(age=age):
+                snap = valid_snapshot()
+                snap["last_trade"]["timestamp"] = snap["last_trade"]["received_at"] = (
+                    now - timedelta(seconds=age)).isoformat()
+                result = evaluate_setup(snap, experimental(),
+                                        max_trade_age_seconds=cfg.stock_max_trade_age_seconds)
+                self.assertEqual(result.reasons == ("stale_trade",), stale, result.reasons)
+
+    def test_strategy_level_none_still_inherits_quote_age(self):
+        # Direct evaluate_setup callers (research/replay) keep the 2 s fallback;
+        # the paper session always passes the config value.
         snapshot = valid_snapshot()
         now = datetime.fromisoformat(snapshot["now"].replace("Z", "+00:00"))
         snapshot["last_trade"]["timestamp"] = snapshot["last_trade"]["received_at"] = (
             now - timedelta(seconds=5)
         ).isoformat()
         self.assertEqual(evaluate_setup(snapshot, experimental()).reasons, ("stale_trade",))
-        # Same 5 s last trade is accepted by a 15 s last-trade limit; quotes stay fresh.
         allowed = evaluate_setup(snapshot, experimental(), max_trade_age_seconds=15)
         self.assertNotEqual(allowed.reasons, ("stale_trade",))
 
@@ -135,7 +169,7 @@ class StockTradeAgeTests(unittest.TestCase):
         )
 
     def test_bounds(self):
-        for bad in ("0", "-1", "61"):
+        for bad in ("0", "-1", "61", "nan", "inf"):
             with self.subTest(bad=bad), self.assertRaises(ConfigError):
                 Config.from_env({**CRYPTO_BASE, "STOCK_MAX_TRADE_AGE_SECONDS": bad})
         self.assertEqual(

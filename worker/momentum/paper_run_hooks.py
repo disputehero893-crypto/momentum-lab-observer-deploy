@@ -316,6 +316,39 @@ def _signal_metrics(decision):
     return metrics
 
 
+def record_day_trade_quote_fallback(logger, result, cycle_id):
+    """OBSERVE-ONLY day-trade / market-movers IEX quote fallback records.
+
+    One signal_evaluated row per record (bounded by the session), always
+    accepted=false, observe_only=true, order_path=none. Never an order event."""
+    day_trade = result.get("day_trade") or {}
+    for index, fallback in enumerate(day_trade.get("quote_fallback_observations") or ()):
+        if not isinstance(fallback, dict) or fallback.get("observe_only") is not True:
+            continue
+        symbol = fallback.get("symbol")
+        logger.log_signal_evaluated(
+            symbol=symbol,
+            accepted=False,
+            reasons=tuple(fallback.get("reasons") or ()),
+            metrics={"quote_fallback": True, "observe_only": True, "order_path": "none",
+                     "path": fallback.get("path"), "watch_policy": fallback.get("watch_policy"),
+                     "strategy_version": day_trade.get("profile"), "pattern": fallback.get("pattern"),
+                     "fallback_mode": fallback.get("mode"), "trigger": fallback.get("trigger"),
+                     "would_accept": fallback.get("would_accept") is True,
+                     "proxy_source": fallback.get("proxy_source"),
+                     "last_trade_price": fallback.get("last_trade_price"),
+                     "last_trade_age_seconds": fallback.get("last_trade_age_seconds"),
+                     "spread_proxy": fallback.get("spread_proxy"),
+                     "spread_proxy_bps": fallback.get("spread_proxy_bps"),
+                     "synthetic_ask_above_entry_limit": fallback.get("synthetic_ask_above_entry_limit"),
+                     "risk_caps_evaluated": False,
+                     "real_outcome": fallback.get("real_outcome")},
+            event_key=("quote-fallback:day-trade:" + logger.run_key + ":" + cycle_id + ":" + str(symbol)
+                       + ":" + str(index)),
+            occurred_at=result.get("completed_at"),
+        )
+
+
 def record_candle_decisions(worker, logger):
     """Ship at most 250 candles per cycle, with a durable replay cursor."""
     if getattr(worker, "day_trade", None) is None or not hasattr(worker, "journal"):
@@ -397,13 +430,16 @@ def record_cycle(worker, result):
         # Only write blockers when the set changes; unchanged sets were the
         # bulk of paper_events growth (about 6 rows per cycle).
         logged_blockers = blockers if blockers != state.get("blockers") else []
+        details = result.get("blocker_details") if isinstance(result.get("blocker_details"), dict) else {}
         for blocker in logged_blockers:
             reason = _map_blocker(blocker)
+            extra = {"context": details[blocker]} if isinstance(details.get(blocker), dict) else {}
             logger.log_blocker(
                 reason,
                 detail=blocker,
                 event_key="blocker:" + logger.run_key + ":" + cycle_id + ":" + str(blocker)[:80],
                 occurred_at=result.get("completed_at"),
+                **extra,
             )
         state["blockers"] = blockers
         session = result.get("session") or {}
@@ -434,6 +470,7 @@ def record_cycle(worker, result):
                     event_key="quote-fallback:" + logger.run_key + ":" + cycle_id + ":" + str(symbol) + ":" + str(index),
                     occurred_at=result.get("completed_at"),
                 )
+        record_day_trade_quote_fallback(logger, result, cycle_id)
         for action in session.get("actions") or []:
             if action.get("kind") in {"paper_entry_intent", "paper_exit_intent"} and action.get("submitted"):
                 intent = action.get("intent") or {}

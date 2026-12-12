@@ -75,6 +75,10 @@ class CandleIexV1Params:
     # (Derek 2026-12-08: no watch-side guard rails; every scanner mover is a
     # candidate). Order controls below (stops, chase, sizing, caps) still apply.
     watch_policy: str = "small_cap_gates"
+    # DAY_TRADE_OPENING_RANGE_GUARD_ENABLED (Strategist draft af8e0f6a, OFF by
+    # default). market_movers only: entry timing/stop/size guard, never a
+    # watch or scan filter. See movers_opening_range_guard.py.
+    opening_range_guard: bool = False
     # Scanner gate (Ross's five factors, RVOL made IEX-relative)
     min_price: Decimal = Decimal("2")
     max_price: Decimal = Decimal("20")
@@ -123,6 +127,8 @@ class CandleIexV1Params:
             raise ValueError("invalid price band")
         if self.watch_policy not in WATCH_POLICIES:
             raise ValueError("watch_policy must be small_cap_gates or market_movers")
+        if type(self.opening_range_guard) is not bool:
+            raise ValueError("opening_range_guard must be a boolean")
         if self.catalyst_policy not in {"prefer", "require"}:
             raise ValueError("catalyst_policy must be prefer or require")
         if not self.timeframes or not set(self.timeframes) <= {"1m", "5m"}:
@@ -137,6 +143,11 @@ class CandleIexV1Params:
             settings.pop("paper_exploration_enabled")
         if self.watch_policy == "small_cap_gates":
             settings.pop("watch_policy")  # legacy config_id unchanged
+        if not self.opening_range_guard:
+            settings.pop("opening_range_guard")  # default config_id unchanged
+        else:
+            from .movers_opening_range_guard import DEFAULT_GUARD
+            settings["opening_range_guard"] = DEFAULT_GUARD.public()
         return sha256(json.dumps(plain(settings), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -422,6 +433,16 @@ class SmallCapCandlePatternsIexV1:
         risk_ps = trigger - stop
         if not entry.is_finite() or not stop.is_finite() or not 0 < stop < entry:
             return self._reject("invalid_stop_or_entry", symbol=sym)
+        guard = None
+        if p.opening_range_guard and p.watch_policy == "market_movers":
+            # Entry-only guard (draft af8e0f6a). Scanning and watching are untouched.
+            from .movers_opening_range_guard import evaluate as guard_entry
+            guard = guard_entry(now=now, entry=entry, stop=stop, one_minute_bars=self._series(sym, "1m").bars,
+                                current_bar=bar, row=self.candidates.get(sym), tick=p.tick)
+            if guard.reject:
+                return self._reject(guard.reject, symbol=sym, opening_range_guard=guard.info)
+            stop = guard.stop
+            risk_ps = trigger - stop
         if not p.paper_exploration_enabled and risk_ps < p.min_stop_per_share:
             return self._reject("stop_too_tight_for_iex_noise", symbol=sym, risk_per_share=risk_ps)
         max_pct = p.max_stop_pct_5m if signal.timeframe == "5m" else p.max_stop_pct
@@ -443,6 +464,9 @@ class SmallCapCandlePatternsIexV1:
         qty = size_shares(price=entry, stop=stop, cost=cost, risk_left=min(self.caps.per_trade_risk, loss_left),
                           portfolio_risk_left=self.caps.per_trade_risk, symbol_notional_left=budget,
                           gross_notional_left=budget, max_shares=self.caps.max_shares)
+        if guard is not None and guard.size_multiplier != 1:
+            from .movers_opening_range_guard import scaled_qty
+            qty = scaled_qty(qty, guard.size_multiplier)
         if qty < 1:
             return self._reject("zero_quantity_under_limits", symbol=sym)
         r = entry - stop
@@ -459,6 +483,8 @@ class SmallCapCandlePatternsIexV1:
             "paper_only": True, "data_feed": self.data_feed, "partial_at_target_fraction": p.partial_fraction,
             "fresh_catalyst": self.catalysts.get(sym, False), "pattern_metrics": signal.metrics,
         })
+        if guard is not None:
+            intent["opening_range_guard"] = guard.info
         self.pending[sym] = {"stop": stop, "entry": entry, "qty": qty, "kind": signal.kind,
                              "expires_at": now + timedelta(seconds=p.limit_ttl_seconds)}
         if p.paper_exploration_enabled:
