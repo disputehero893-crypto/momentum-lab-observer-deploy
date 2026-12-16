@@ -87,6 +87,43 @@ def parse_time(value):
     return parsed.astimezone(timezone.utc)
 
 
+def standing_quote_tolerance(config):
+    """IEX standing-quote tolerance for the day-trade (movers) path, else None.
+
+    Reuses the reviewed IEX sparseness limit stock_max_trade_age_seconds (the
+    stale_trade cutoff); no new setting and no config-hash change."""
+    tolerance = getattr(config, "stock_max_trade_age_seconds", None)
+    if getattr(config, "data_feed", None) != "iex" or type(tolerance) not in (int, float):
+        return None
+    return float(tolerance) if 0 < tolerance <= 60 else None
+
+
+def quote_feed_age(quote, now, *, standing_tolerance=None):
+    """Seconds of feed age to compare with the quote age limit; -1.0 when invalid.
+
+    Strict rule: the older of the quote's source timestamp and its receipt time.
+    IEX publishes a quote only when its top of book changes, so on the free IEX
+    feed the source timestamp is the time of the last change, not of the read.
+    When standing_tolerance is given, an IEX quote with a valid two-sided book
+    (0 < bid <= ask) whose last change is at most that many seconds old is a
+    standing quote: its age is the receipt age (how long ago the snapshot was
+    read). Missing, one-sided, crossed, future-dated or older quotes keep the
+    strict rule, so a genuinely stale or invalid quote still fails.
+    """
+    source_age = (now - parse_time(quote["timestamp"])).total_seconds()
+    receipt_age = (now - parse_time(quote["received_at"])).total_seconds()
+    if source_age < 0 or receipt_age < 0:
+        return -1.0
+    if standing_tolerance is not None and quote.get("feed") == "iex" and source_age <= standing_tolerance:
+        try:
+            bid, ask = Decimal(str(quote["bid"])), Decimal(str(quote["ask"]))
+        except (ArithmeticError, ValueError, TypeError, KeyError):
+            bid = ask = Decimal("0")
+        if bid.is_finite() and ask.is_finite() and 0 < bid <= ask:
+            return receipt_age
+    return max(source_age, receipt_age)
+
+
 def _bars_json(body):
     """Preserve numeric literals only on the stock-bars observation route."""
     def unique(pairs):
@@ -339,12 +376,12 @@ class PaperClient:
         identity = "|".join([intent["symbol"], intent["side"], setup, str(intent.get("exit_generation", "0"))])
         return "mlab_" + sha256(identity.encode()).hexdigest()[:36]
 
-    def _submission_freshness(self, intent, quote):
+    def _submission_freshness(self, intent, quote, *, day_trade=False):
         """Recheck time-sensitive evidence after potentially blocking guards."""
         now = self.clock()
-        age = (now - parse_time(quote["timestamp"])).total_seconds()
-        receipt_age = (now - parse_time(quote["received_at"])).total_seconds()
-        if age < 0 or receipt_age < 0 or max(age, receipt_age) > self.config.quote_max_age_seconds:
+        age = quote_feed_age(quote, now,
+                             standing_tolerance=standing_quote_tolerance(self.config) if day_trade else None)
+        if age < 0 or age > self.config.quote_max_age_seconds:
             raise PaperDisabled("Quote stale before order submission")
         intent_age = (now - parse_time(intent["observed_at"])).total_seconds()
         if not 0 <= intent_age <= 2:
@@ -502,7 +539,7 @@ class PaperClient:
             # A definitive rejection/not-sent event can be inspected, but this setup still does not retry automatically.
             raise AmbiguousSubmission("Previously attempted order not found; automatic resubmission blocked")
         guard()
-        self._submission_freshness(intent, quote)
+        self._submission_freshness(intent, quote, day_trade=scope is not None)
         if intent["side"] == "buy":
             self._require_equity_buy_authority(journal)
             self._require_equity_buy_budget(qty, price, intent.get("stop_price"), risk, day_trade=scope is not None)
@@ -512,7 +549,7 @@ class PaperClient:
         # Recheck the locally durable kill switch immediately before the external request.
         try:
             guard()
-            self._submission_freshness(intent, quote)
+            self._submission_freshness(intent, quote, day_trade=scope is not None)
             if intent["side"] == "buy":
                 self._require_equity_buy_authority(journal)
         except Exception:

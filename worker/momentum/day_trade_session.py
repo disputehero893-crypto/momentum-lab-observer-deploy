@@ -28,7 +28,7 @@ from decimal import Decimal
 from typing import Any, Callable
 
 from .activities import crypto_paper_pair
-from .alpaca import PaperDisabled, parse_time
+from .alpaca import PaperDisabled, parse_time, quote_feed_age, standing_quote_tolerance
 from .day_trade_core import DTBar, REGULAR_CLOSE, REGULAR_OPEN, SessionClock, cents_down, cost_allowance
 from .execution_safety import STOCK_DAILY_LOSS_CUTOFF, stock_daily_loss_cutoff_hit
 from .ledger import paper_session_ledger_valid
@@ -46,6 +46,10 @@ MOVERS_MAX_SCAN_ROWS = 200
 SCAN_INTERVAL_SECONDS = 60.0
 CANDLE_JOURNAL_RUN = "paper-candles"
 CANDLE_JOURNAL_EVENT = "paper_candle_decisions"
+# An entry refreshes the session ledger first when its watermark would expire
+# within this many seconds (ledger.PAPER_SESSION_LEDGER_MAX_AGE_SECONDS = 15),
+# leaving room for the quote read, the paper screen and the submit guards.
+LEDGER_SUBMIT_HEADROOM_SECONDS = 5
 _SUBMISSION_REFUSALS = {
     "after_entry_cutoff": "after_entry_cutoff",
     "complete_current_session_pnl_and_fee_ledger_missing": "session_ledger_stale_before_submit",
@@ -618,7 +622,7 @@ class DayTradeEquitySession:
                     if cid:
                         seen.add(str(cid))
             now = self.clock()
-            age = max((now - parse_time(quote[k])).total_seconds() for k in ("timestamp", "received_at"))
+            age = quote_feed_age(quote, now, standing_tolerance=standing_quote_tolerance(self.config))
             net_pnl = Decimal(str(ledger["realized_pnl"])) - Decimal(str(ledger["fees"]))
             state = RiskState(exposure=exposure, realized_daily_pnl=net_pnl,
                               open_positions=count, feed_age_ms=int(age * 1000) if age >= 0 else -1,
@@ -769,7 +773,19 @@ class DayTradeEquitySession:
         except Exception:
             return None
 
-    def cycle(self, *, execute: bool, session_ledger: dict | None, allow_entries: bool = True) -> dict:
+    def _refreshed_ledger(self, refresh_ledger):
+        """A newly imported, valid session ledger, or None. Never raises."""
+        try:
+            candidate = refresh_ledger()
+        except Exception:
+            return None
+        return candidate if paper_session_ledger_valid(candidate, self.clock()) else None
+
+    def cycle(self, *, execute: bool, session_ledger: dict | None, allow_entries: bool = True,
+              refresh_ledger: Callable[[], dict | None] | None = None) -> dict:
+        """refresh_ledger (optional) re-imports broker activities and returns a fresh
+        session ledger. It runs only right before an armed entry whose ledger would
+        go stale before submission; the submit guard still checks the ledger."""
         status = {"profile": self.profile, "active": False, "execute": bool(execute), "blockers": list(self.blockers),
                   "actions": [], "decisions": [], "exit_fills": [], "errors": [], "orders_submitted": 0}
         self.last_status = status
@@ -972,6 +988,16 @@ class DayTradeEquitySession:
                             action["qty"] = qty
                 else:
                     action["kind"] = "day_trade_entry"
+                    if (refresh_ledger is not None and execute and reconciled and not halted and not status["errors"]
+                            and not paper_session_ledger_valid(
+                                session_ledger, self.clock() + timedelta(seconds=LEDGER_SUBMIT_HEADROOM_SECONDS))):
+                        refreshed = self._refreshed_ledger(refresh_ledger)
+                        status["ledger_refreshes"] = status.get("ledger_refreshes", 0) + 1
+                        if refreshed is not None:
+                            # The submit guard closes over session_ledger and sees this one.
+                            session_ledger, ledger_ok = refreshed, True
+                        else:
+                            status["ledger_refresh_failed"] = True
                     if not (execute and reconciled and ledger_ok and not halted and not status["errors"]):
                         action["skipped"] = "entries_not_armed_or_not_reconciled"
                     elif not self.scope.allows(sym):
