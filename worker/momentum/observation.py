@@ -849,10 +849,19 @@ class ObservationWorker:
                         "blockers": list(session_ledger.get("blockers") or []),
                     }
                 if self.day_trade is not None:
+                    def refresh_session_ledger():
+                        # Fresh activity import for an entry about to be submitted. The
+                        # cycle's ledger watermark (15 s max age) is set before the
+                        # large-cap session and the movers scan, which can outlast it.
+                        fresh, _receipt = self._accounting(account_id, uuid.uuid4().hex, self.clock(),
+                                                           broker_account=broker_account)
+                        return fresh if ledger_ready(fresh) else None
+
                     try:
                         self.day_trade.advisor = self.session.advisor
                         result["day_trade"] = self.day_trade.cycle(
-                            execute=bool(execute), session_ledger=session_ledger if ledger_ready(session_ledger) else None)
+                            execute=bool(execute), session_ledger=session_ledger if ledger_ready(session_ledger) else None,
+                            refresh_ledger=refresh_session_ledger if execute else None)
                     except Exception:
                         result["day_trade"] = {"profile": self.config.day_trade_profile, "active": False,
                                                "errors": ["day_trade_cycle_failed"]}
